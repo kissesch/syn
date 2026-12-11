@@ -1,7 +1,3 @@
-// wrangler.jsonc is JSONC (comments allowed) and this repo commits to zero new
-// dependencies, so this test avoids a JSONC parser and instead extracts the
-// two `secrets.required` array spans as raw text, mirroring the technique
-// src/public-pages.test.ts uses for its own no-new-dependency constraint.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -49,7 +45,7 @@ describe("wrangler.jsonc secrets.required", () => {
 		};
 		const bindings = packageJson.cloudflare?.bindings ?? {};
 
-		for (const variable of [...oidcVariables, "OIDC_PROVIDER_NAME", "OIDC_SCOPES", "OIDC_ACCOUNT_ISSUER", "AUTH_EMAIL_PASSWORD"]) {
+		for (const variable of [...oidcVariables, "OIDC_PROVIDER_NAME", "OIDC_SCOPES", "AUTH_EMAIL_PASSWORD"]) {
 			expect(bindings, `cloudflare.bindings is missing "${variable}"`).toHaveProperty(variable);
 		}
 	});

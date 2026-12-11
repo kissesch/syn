@@ -9,7 +9,7 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import ts from "typescript";
+import ts from "typescript-legacy";
 
 const projectDir = fileURLToPath(new URL("../", import.meta.url));
 const sourceDir = path.resolve(projectDir, "../../packages/vault-crypto/src");
@@ -25,6 +25,7 @@ export async function buildVaultCrypto({ check = false } = {}) {
     if (error?.code !== "ENOENT") throw error;
     await access(path.join(vendorDir, "vault-crypto.js"));
     await access(path.join(vendorDir, "vault-crypto.d.ts"));
+    await access(path.join(vendorDir, "key-transfer-format.js"));
     return;
   }
   const result = await build({
@@ -36,7 +37,18 @@ export async function buildVaultCrypto({ check = false } = {}) {
     minify: true,
     write: false,
   });
-  const files = new Map([["vault-crypto.js", result.outputFiles[0].contents]]);
+  // Keep client cryptography and WASM out of the standalone server bundle.
+  const format = await build({
+    absWorkingDir: projectDir,
+    entryPoints: [path.join(sourceDir, "key-transfer-format.ts")],
+    bundle: true,
+    format: "esm",
+    write: false,
+  });
+  const files = new Map([
+    ["vault-crypto.js", result.outputFiles[0].contents],
+    ["key-transfer-format.js", format.outputFiles[0].contents],
+  ]);
   const declarations = ts.createProgram([path.join(sourceDir, "index.ts")], {
     declaration: true,
     emitDeclarationOnly: true,
@@ -49,6 +61,7 @@ export async function buildVaultCrypto({ check = false } = {}) {
     types: [],
   });
   const emitted = declarations.emit(undefined, (filename, text) => {
+    if (filename.endsWith(".internal.d.ts")) return;
     files.set(
       path.basename(filename) === "index.d.ts"
         ? "vault-crypto.d.ts"

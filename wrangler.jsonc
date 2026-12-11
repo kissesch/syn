@@ -8,7 +8,7 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "syn",
-	"main": "src/index.ts",
+	"main": "src/deploy/targets/cloudflare-community/worker.ts",
 	"compatibility_date": "2026-04-14",
 	"compatibility_flags": [
 		"nodejs_compat"
@@ -61,7 +61,7 @@
 	],
 	"vars": {
 		"SYNC_TOKEN_TTL_SECONDS": 120,
-		"SELF_HOSTED": true
+		"VERSION_HISTORY_RETENTION_DAYS": 1
 	},
 	"secrets": {
 		"required": [
@@ -142,7 +142,6 @@
 			],
 			"vars": {
 				"SYNC_TOKEN_TTL_SECONDS": 120,
-				"SELF_HOSTED": false,
 				"WWW_BASE_URL": "https://synch.run"
 			},
 			"secrets": {
@@ -160,7 +159,22 @@
 			},
 			"observability": {
 				"enabled": true,
-			}
+			},
+			"main": "src/deploy/targets/cloudflare-managed/worker.ts"
 		}
+	},
+	"build": {
+		"command": "pnpm run build:public",
+		"watch_dir": [
+			"./web",
+			"./vite.config.mts",
+			"./scripts/build-public.mjs",
+			"./src/server/http/public-ui-paths.mjs"
+		]
+	},
+	"triggers": {
+		"crons": [
+			"*/5 * * * *"
+		]
 	}
 }

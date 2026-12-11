@@ -2,22 +2,22 @@ import { env } from "cloudflare:workers";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { createDb } from "../../../src/db/client";
-import * as schema from "../../../src/db/d1";
+import { createDb } from "../../../src/deploy/runtimes/cloudflare/app-db";
+import * as schema from "../../../src/server/db/d1";
 import { uniqueId } from "../../helpers/api";
-import { createFakeIdp, type FakeIdp } from "../../helpers/fake-idp";
-import { installFakeIdpFetch } from "./fake-idp-fetch";
+import type { FakeIdp } from "../../helpers/fake-idp";
+import {
+	apiOrigin,
+	completeOidcCallback,
+	setCookieHeader,
+	setUpFakeIdp,
+	signIdTokenForCallback,
+	startOidcSignIn,
+} from "./oidc-helpers";
 import { requestWithEnv, type RuntimeTestEnv } from "./helpers";
 
-const FAKE_IDP_ISSUER = "https://fake-idp.test";
 const OIDC_CLIENT_SECRET = "test-oidc-client-secret";
 const PASSWORD = "supersecret123";
-
-type AuthorizeResult = {
-	response: Response;
-	url: URL;
-	cookie: string;
-};
 
 // Linking follows the same policy as the built-in social providers: an IdP
 // sign-in links into the local row owning the asserted email only when the
@@ -42,20 +42,21 @@ describe("OIDC account linking", () => {
 			throw new Error("pre-registered user row was not created");
 		}
 
+		const sub = uniqueId("oidc-sub");
 		const authorize = await startOidcSignIn(testEnv);
 		signIdTokenForCallback(idp, authorize, {
-			sub: uniqueId("oidc-sub"),
+			sub,
 			email,
 			emailVerified: true,
 		});
 		const callback = await completeOidcCallback(testEnv, authorize);
 		expect(callback.status).toBe(302);
 
-		const linkedAccounts = await findOidcAccountRows(idp.issuer);
+		const linkedAccounts = await findOidcAccountRowsBySubject(idp.issuer, sub);
 		expect(linkedAccounts).toHaveLength(1);
 		expect(linkedAccounts[0]?.userId).toBe(preRegisteredUser.id);
 
-		const session = await requestWithEnv("/api/auth/get-session", testEnv, {
+		const session = await requestWithEnv("/v1/auth/get-session", testEnv, {
 			headers: { cookie: setCookieHeader(callback) },
 		});
 		expect(session.status).toBe(200);
@@ -68,14 +69,13 @@ describe("OIDC account linking", () => {
 		const sub = uniqueId("shared-subject");
 		const users: string[] = [];
 		for (const tenant of ["tenant-a", "tenant-b"]) {
-			const idp = await createFakeIdp(`${origin}/${tenant}`);
-			installFakeIdpFetch(idp, { discoveryUrl: idp.discoveryUrl, jwksUrl: idp.jwksUrl, tokenUrl: idp.tokenUrl });
+			const idp = await setUpFakeIdp(`${origin}/${tenant}`);
 			const testEnv = oidcTestEnv(idp);
 			const email = `${uniqueId(tenant)}@example.com`;
 			const authorize = await startOidcSignIn(testEnv);
 			signIdTokenForCallback(idp, authorize, { sub, email });
 			const callback = await completeOidcCallback(testEnv, authorize);
-			const session = await requestWithEnv("/api/auth/get-session", testEnv, {
+			const session = await requestWithEnv("/v1/auth/get-session", testEnv, {
 				headers: { cookie: setCookieHeader(callback) },
 			});
 			const body = await session.json() as { user: { id: string; email: string } };
@@ -88,27 +88,26 @@ describe("OIDC account linking", () => {
 		expect(users[0]).not.toBe(users[1]);
 	});
 
-	it("links a full-issuer identity to its existing origin-scoped account by verified email", async () => {
-		const idp = await createFakeIdp(`https://${uniqueId("migration")}.idp.test/tenant`);
-		installFakeIdpFetch(idp, { discoveryUrl: idp.discoveryUrl, jwksUrl: idp.jwksUrl, tokenUrl: idp.tokenUrl });
-		const email = `${uniqueId("migration-user")}@example.com`;
+	it("recognizes a migrated account by issuer and subject even when the email changes", async () => {
+		const idp = await setUpFakeIdp(`https://${uniqueId("migration")}.idp.test/tenant`);
 		const sub = uniqueId("migration-sub");
-		const testEnv = oidcTestEnv(idp);
-		const previousEnv = { ...testEnv, OIDC_ACCOUNT_ISSUER: new URL(idp.issuer).origin };
-		const previous = await startOidcSignIn(previousEnv);
-		signIdTokenForCallback(idp, previous, { sub, email });
-		await completeOidcCallback(previousEnv, previous);
-		const [before] = await findUserRowsByEmail(email);
-		expect(before).toBeDefined();
+		const userId = uniqueId("existing-user");
+		const db = createDb(env.DB);
+		await db.insert(schema.user).values({
+			id: userId, name: "Existing user", email: `${userId}@example.com`, emailVerified: true,
+		});
+		await env.DB.prepare(
+			"INSERT INTO account (id, provider_id, account_id, user_id, updated_at) VALUES (?, 'oidc', json_array(?, ?), ?, ?)",
+		).bind(uniqueId("account"), idp.issuer, sub, userId, Date.now()).run();
 
+		const testEnv = oidcTestEnv(idp);
 		const authorize = await startOidcSignIn(testEnv);
-		signIdTokenForCallback(idp, authorize, { sub, email });
+		signIdTokenForCallback(idp, authorize, { sub, email: `${uniqueId("changed")}@example.com` });
 		const callback = await completeOidcCallback(testEnv, authorize);
-		const session = await requestWithEnv("/api/auth/get-session", testEnv, { headers: { cookie: setCookieHeader(callback) } });
-		expect(await session.json()).toMatchObject({ user: { id: before!.id, email } });
-		const accounts = await findOidcAccountRowsBySubject(idp.issuer, sub);
-		expect(accounts).toHaveLength(1);
-		expect(accounts[0]?.userId).toBe(before!.id);
+		const session = await requestWithEnv("/v1/auth/get-session", testEnv, {
+			headers: { cookie: setCookieHeader(callback) },
+		});
+		expect(await session.json()).toMatchObject({ user: { id: userId } });
 	});
 
 	it("promotes the local row to emailVerified: true after the first successful link", async () => {
@@ -197,24 +196,10 @@ describe("OIDC account linking", () => {
 	});
 });
 
-async function setUpFakeIdp(): Promise<FakeIdp> {
-	const idp = await createFakeIdp(FAKE_IDP_ISSUER);
-	installFakeIdpFetch(idp, {
-		discoveryUrl: idp.discoveryUrl,
-		jwksUrl: idp.jwksUrl,
-		tokenUrl: idp.tokenUrl,
-	});
-	return idp;
-}
-
-function apiOrigin(): string {
-	return new URL(process.env.BETTER_AUTH_URL ?? "").origin;
-}
-
 function oidcTestEnv(idp: FakeIdp, allowedEmail = "owner@example.com"): RuntimeTestEnv {
 	return {
 		...env,
-		SELF_HOSTED: true,
+		target: "community",
 		AUTH_ALLOWED_EMAILS: allowedEmail,
 		OIDC_DISCOVERY_URL: idp.discoveryUrl,
 		OIDC_CLIENT_ID: idp.clientId,
@@ -227,71 +212,8 @@ function callbackErrorCode(response: Response): string | null {
 	return location ? new URL(location, apiOrigin()).searchParams.get("error") : null;
 }
 
-function setCookieHeader(response: Response): string {
-	return response.headers
-		.getSetCookie()
-		.map((pair) => pair.split(";")[0] ?? "")
-		.filter(Boolean)
-		.join("; ");
-}
-
-async function startOidcSignIn(testEnv: RuntimeTestEnv): Promise<AuthorizeResult> {
-	const response = await requestWithEnv("/api/auth/sign-in/social", testEnv, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({
-			provider: "oidc",
-			callbackURL: `${apiOrigin()}/dashboard`,
-			errorCallbackURL: `${apiOrigin()}/sign-in-error`,
-		}),
-	});
-	const body = (await response.json()) as { url?: string };
-	if (!body.url) {
-		throw new Error(
-			`sign-in/social did not return an authorization url (status ${response.status})`,
-		);
-	}
-
-	return { response, url: new URL(body.url), cookie: setCookieHeader(response) };
-}
-
-async function completeOidcCallback(
-	testEnv: RuntimeTestEnv,
-	authorize: AuthorizeResult,
-): Promise<Response> {
-	const state = authorize.url.searchParams.get("state") ?? "";
-	return await requestWithEnv(
-		`/api/auth/callback/oidc?code=fake-authorization-code&state=${encodeURIComponent(state)}`,
-		testEnv,
-		{
-			redirect: "manual",
-			headers: { cookie: authorize.cookie },
-		},
-	);
-}
-
-/** Signs an id_token that echoes the authorize request's nonce, so verification succeeds. */
-function signIdTokenForCallback(
-	idp: FakeIdp,
-	authorize: AuthorizeResult,
-	overrides: { email?: string; sub?: string; emailVerified?: boolean } = {},
-): void {
-	const nonce = authorize.url.searchParams.get("nonce") ?? "";
-	idp.tokenHandler = async () => ({
-		status: 200,
-		body: idp.tokenResponse(
-			await idp.signIdToken({
-				nonce,
-				email: overrides.email,
-				sub: overrides.sub,
-				email_verified: overrides.emailVerified,
-			}),
-		),
-	});
-}
-
 async function signUpPassword(testEnv: RuntimeTestEnv, email: string): Promise<Response> {
-	return await requestWithEnv("/api/auth/sign-up/email", testEnv, {
+	return await requestWithEnv("/v1/auth/sign-up/email", testEnv, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ name: "Pre-registered account", email, password: PASSWORD }),
@@ -305,16 +227,6 @@ async function findUserRowsByEmail(
 	return await db.select().from(schema.user).where(eq(schema.user.email, email));
 }
 
-async function findOidcAccountRows(
-	issuer: string,
-): Promise<(typeof schema.account.$inferSelect)[]> {
-	const db = createDb(env.DB);
-	return await db
-		.select()
-		.from(schema.account)
-		.where(and(eq(schema.account.issuer, issuer), eq(schema.account.providerId, "oidc")));
-}
-
 async function findOidcAccountRowsBySubject(
 	issuer: string,
 	sub: string,
@@ -323,5 +235,5 @@ async function findOidcAccountRowsBySubject(
 	return await db
 		.select()
 		.from(schema.account)
-		.where(and(eq(schema.account.issuer, issuer), eq(schema.account.accountId, sub)));
+		.where(and(eq(schema.account.providerId, "oidc"), eq(schema.account.accountId, JSON.stringify([issuer, sub]))));
 }

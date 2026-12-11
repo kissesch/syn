@@ -1,0 +1,729 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	createMockCoordinatorSocketService, socketServiceMock, testSocketSession,
+} from "../../../../../test/helpers/coordinator";
+import { closeAllTestSqliteCoordinators, DEFAULT_TEST_LIMITS } from "../../../../../test/helpers/sqlite-coordinator";
+import { author, createTestEngine } from "../../../../../test/helpers/vault-engine";
+import { createCoordinatorApi } from "../coordinator-api";
+import { CoordinatorControlMessageHandler } from "./control-message-handler";
+import { parseClientControlMessage } from "./protocol";
+import type { SocketGateway } from "./socket-gateway";
+
+afterEach(() => {
+	vi.useRealTimers();
+	closeAllTestSqliteCoordinators();
+});
+
+async function createControlService(socket: SocketGateway) {
+	const { engine, statusWriter } = await createTestEngine({ socketGateway: socket });
+	const api = createCoordinatorApi(engine);
+	const handler = new CoordinatorControlMessageHandler(socket, api);
+	return Object.assign(api, {
+		async handleSocketMessage(message: string, id = "test") {
+			const parsed = parseClientControlMessage(JSON.parse(message));
+			if (!parsed.success) throw new Error("Invalid test control message");
+			await handler.handle(id, parsed.data);
+		},
+		handleSocketDisconnect: () => handler.handleDisconnect("test"),
+		async activeConnections() {
+			await api.flushHealthSummary();
+			return statusWriter.upsert.mock.lastCall?.[0].activeLocalVaultCount;
+		},
+	});
+}
+
+describe("coordinator websocket control messages", () => {
+	it("loads subscription limits only when initializing a new vault", async () => {
+		const limits = { ...DEFAULT_TEST_LIMITS, storageLimitBytes: 50_000_000 };
+		const initialLimits = { readInitialVaultLimits: vi.fn(async () => limits) };
+		const { engine, sqlite } = await createTestEngine({ initialLimits });
+		await sqlite.lifecycle.purgeVaultState();
+		await engine.connections.prepare("token", author.vaultId);
+		expect(engine.vault.storageStatus().storageLimitBytes).toBe(limits.storageLimitBytes);
+		initialLimits.readInitialVaultLimits.mockRejectedValue(new Error("unexpected account read"));
+		await engine.connections.prepare("token", author.vaultId);
+		expect(initialLimits.readInitialVaultLimits).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not broadcast cursor advancement back to the socket that committed", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+		const commitMutations = vi
+			.spyOn(service, "commitMutations")
+			.mockResolvedValue({
+				message: {
+					type: "commit_mutations_committed",
+					requestId: "request-commit",
+					cursor: 42,
+					results: [
+						{
+							status: "accepted",
+							mutationId: "mutation-1",
+							cursor: 42,
+							entryId: "entry-1",
+							revision: 3,
+						},
+					],
+				},
+				broadcastCursor: 42,
+			});
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "commit_mutations",
+				requestId: "request-commit",
+				mutations: [
+					{
+						mutationId: "mutation-1",
+						entryId: "entry-1",
+						op: "delete",
+						baseRevision: 2,
+						blobId: null,
+						encryptedMetadata: "metadata",
+					},
+				],
+			}),
+		);
+
+		expect(commitMutations).toHaveBeenCalledWith(session, {
+			type: "commit_mutations",
+			requestId: "request-commit",
+			mutations: [
+				{
+					mutationId: "mutation-1",
+					entryId: "entry-1",
+					op: "delete",
+					baseRevision: 2,
+					blobId: null,
+					encryptedMetadata: "metadata",
+				},
+			],
+		});
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "commit_mutations_committed",
+			requestId: "request-commit",
+			cursor: 42,
+			results: [
+				{
+					status: "accepted",
+					mutationId: "mutation-1",
+					cursor: 42,
+					entryId: "entry-1",
+					revision: 3,
+				},
+			],
+		});
+		expect(socketService.broadcastExcept).toHaveBeenCalledWith("test", {
+			type: "cursor_advanced",
+			cursor: 42,
+		});
+		expect(socketService.broadcastStorageStatus).not.toHaveBeenCalled();
+	});
+
+	it("does not send a commit failure after the commit response when cursor broadcast fails", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+		vi.spyOn(service, "commitMutations").mockResolvedValue({
+			message: {
+				type: "commit_mutations_committed",
+				requestId: "request-commit",
+				cursor: 42,
+				results: [
+					{
+						status: "accepted",
+						mutationId: "mutation-1",
+						cursor: 42,
+						entryId: "entry-1",
+						revision: 3,
+					},
+				],
+			},
+			broadcastCursor: 42,
+		});
+		vi.mocked(socketService.broadcastExcept).mockImplementation(() => {
+			throw new Error("broadcast failed");
+		});
+
+		try {
+			await service.handleSocketMessage(
+				JSON.stringify({
+					type: "commit_mutations",
+					requestId: "request-commit",
+					mutations: [
+						{
+							mutationId: "mutation-1",
+							entryId: "entry-1",
+							op: "delete",
+							baseRevision: 2,
+							blobId: null,
+							encryptedMetadata: "metadata",
+						},
+					],
+				}),
+			);
+		} finally {
+			consoleError.mockRestore();
+		}
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledTimes(1);
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "commit_mutations_committed",
+			requestId: "request-commit",
+			cursor: 42,
+			results: [
+				{
+					status: "accepted",
+					mutationId: "mutation-1",
+					cursor: 42,
+					entryId: "entry-1",
+					revision: 3,
+				},
+			],
+		});
+		expect(socketService.sendSocketMessage).not.toHaveBeenCalledWith(
+			"test",
+			expect.objectContaining({
+				type: "commit_mutations_failed",
+				requestId: "request-commit",
+			}),
+		);
+	});
+
+	it("restores entry history over the websocket control channel and broadcasts the cursor", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+		const restoreEntryVersion = vi
+			.spyOn(service, "restoreEntryVersion")
+			.mockResolvedValue({
+				message: {
+					type: "entry_version_restored",
+					requestId: "request-restore",
+					entryId: "entry-1",
+					restoredFromVersionId: "version-1",
+					restoredFromRevision: 1,
+					cursor: 42,
+					revision: 3,
+				},
+				broadcastCursor: 42,
+			});
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "restore_entry_version",
+				requestId: "request-restore",
+				entryId: "entry-1",
+				versionId: "version-1",
+				baseRevision: 2,
+				op: "upsert",
+				blobId: "blob-1",
+				encryptedMetadata: "ciphertext",
+			}),
+		);
+
+		expect(restoreEntryVersion).toHaveBeenCalledWith(session, {
+			type: "restore_entry_version",
+			requestId: "request-restore",
+			entryId: "entry-1",
+			versionId: "version-1",
+			baseRevision: 2,
+			op: "upsert",
+			blobId: "blob-1",
+			encryptedMetadata: "ciphertext",
+		});
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "entry_version_restored",
+			requestId: "request-restore",
+			entryId: "entry-1",
+			restoredFromVersionId: "version-1",
+			restoredFromRevision: 1,
+			cursor: 42,
+			revision: 3,
+		});
+		expect(socketService.broadcastExcept).toHaveBeenCalledWith("test", {
+			type: "cursor_advanced",
+			cursor: 42,
+		});
+		expect(socketService.broadcastStorageStatus).not.toHaveBeenCalled();
+	});
+
+	it("includes policy and storage status in the hello acknowledgement", async () => {
+		const socketService = socketServiceMock();
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "hello",
+				requestId: "request-hello",
+				lastKnownCursor: 0,
+			}),
+		);
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "hello_ack",
+			requestId: "request-hello",
+			cursor: 0,
+			presenceSupported: true,
+			policy: {
+				storageLimitBytes: DEFAULT_TEST_LIMITS.storageLimitBytes,
+				maxFileSizeBytes: 10_000_000,
+			},
+			storageStatus: {
+				storageUsedBytes: 0,
+				storageLimitBytes: DEFAULT_TEST_LIMITS.storageLimitBytes,
+			},
+		});
+		expect(await service.activeConnections()).toBe(1);
+	});
+
+	it("rejects a hello cursor that is ahead of the server cursor", async () => {
+		const socketService = socketServiceMock();
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "hello",
+				requestId: "request-hello",
+				lastKnownCursor: 12,
+			}),
+		);
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "session_error",
+			code: "cursor_ahead_of_server",
+			message:
+				"Sync was paused because this device's sync history no longer matches the remote vault. To resume syncing, disconnect and reconnect the remote vault in Synch settings.",
+		});
+		expect(await service.activeConnections()).toBe(0);
+	});
+
+	it("acknowledges heartbeat messages", async () => {
+		const socketService = socketServiceMock();
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "heartbeat",
+				requestId: "request-heartbeat",
+			}),
+		);
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "heartbeat_ack",
+			requestId: "request-heartbeat",
+		});
+	});
+
+	it("detaches the current local vault over the websocket control channel", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.hello(session, 0);
+		expect(await service.activeConnections()).toBe(1);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "detach_local_vault",
+				requestId: "request-detach",
+			}),
+		);
+
+		expect(await service.activeConnections()).toBe(0);
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "local_vault_detached",
+			requestId: "request-detach",
+		});
+	});
+
+	it("enables storage status updates only after a socket watches them", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "watch_storage_status",
+			}),
+		);
+
+		expect(socketService.attachSocketSession).toHaveBeenCalledWith("test", {
+			...session,
+			wantsStorageStatus: true,
+		});
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("test", {
+			type: "storage_status_updated",
+			storageStatus: {
+				storageUsedBytes: 0,
+				storageLimitBytes: DEFAULT_TEST_LIMITS.storageLimitBytes,
+			},
+		});
+	});
+
+	it("disables storage status updates when a socket stops watching them", async () => {
+		const session = testSocketSession({ wantsStorageStatus: true });
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "unwatch_storage_status",
+			}),
+		);
+
+		expect(socketService.attachSocketSession).toHaveBeenCalledWith("test", {
+			...session,
+			wantsStorageStatus: false,
+		});
+		expect(socketService.sendSocketMessage).not.toHaveBeenCalled();
+	});
+
+	it("enables presence updates only after a socket watches them", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "watch_presence",
+				entryIds: ["entry-1", "entry-2"],
+			}),
+		);
+
+		expect(socketService.attachSocketSession).toHaveBeenCalledWith("test", {
+			...session,
+			presenceWatchEntryIds: ["entry-1", "entry-2"],
+			wantsPresence: true,
+		});
+	});
+
+	it("replays only matching presence payloads after a watcher publishes its entry", async () => {
+		const session = testSocketSession({ wantsPresence: true });
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(1, 2),
+			}),
+			"peer",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "watch_presence",
+				entryIds: ["entry-1"],
+			}),
+			"watcher",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-2",
+				selection: presenceSelection(3, 4),
+			}),
+			"other",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(5, 6),
+			}),
+			"watcher",
+		);
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("watcher", {
+			type: "presence_updated",
+			presenceId: "peer",
+			entryId: "entry-1",
+			userId: "user-1",
+			displayName: "User",
+			selection: presenceSelection(1, 2),
+		});
+		expect(socketService.sendSocketMessage).not.toHaveBeenCalledWith(
+			"watcher",
+			{
+				type: "presence_updated",
+				presenceId: "other",
+				entryId: "entry-2",
+				userId: "user-1",
+				displayName: "User",
+				selection: presenceSelection(3, 4),
+			},
+		);
+	});
+
+	it("replays existing payloads for every newly watched entry", async () => {
+		const sessions = {
+			peer: testSocketSession({
+				userId: "ada",
+				localVaultId: "phone",
+				wantsPresence: true,
+			}),
+			watcher: testSocketSession({
+				userId: "bob",
+				localVaultId: "laptop",
+				wantsPresence: true,
+			}),
+		};
+		const socketService = createMockCoordinatorSocketService({
+			readSocketSession: vi.fn(
+				(connectionId: string) =>
+					sessions[connectionId as keyof typeof sessions] ?? null,
+			),
+		});
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-2",
+				selection: presenceSelection(1, 2),
+			}),
+			"peer",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "watch_presence",
+				entryIds: ["entry-1", "entry-2"],
+			}),
+			"watcher",
+		);
+
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("watcher", {
+			type: "presence_updated",
+			presenceId: "peer",
+			entryId: "entry-2",
+			userId: "ada",
+			displayName: "User",
+			selection: presenceSelection(1, 2),
+		});
+	});
+
+	it("stamps presence updates with the sender socket session identity", async () => {
+		const sessions: Record<string, ReturnType<typeof testSocketSession>> = {
+			peer: testSocketSession({
+				userId: "ada",
+				localVaultId: "phone",
+				displayName: "Ada",
+				wantsPresence: true,
+			}),
+			watcher: testSocketSession({
+				userId: "bob",
+				localVaultId: "laptop",
+				wantsPresence: true,
+			}),
+		};
+		const socketService = createMockCoordinatorSocketService({
+			readSocketSession: vi.fn(
+				(connectionId: string) => sessions[connectionId] ?? null,
+			),
+		});
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(1, 2),
+			}),
+			"peer",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "watch_presence",
+				entryIds: ["entry-1"],
+			}),
+			"watcher",
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(3, 4),
+			}),
+			"watcher",
+		);
+
+		expect(socketService.broadcastPresenceToWatchers).toHaveBeenCalledWith(
+			"entry-1",
+			"peer",
+			{
+				type: "presence_updated",
+				presenceId: "peer",
+				entryId: "entry-1",
+				userId: "ada",
+				displayName: "Ada",
+				selection: presenceSelection(1, 2),
+			},
+		);
+		expect(socketService.sendSocketMessage).toHaveBeenCalledWith("watcher", {
+			type: "presence_updated",
+			presenceId: "peer",
+			entryId: "entry-1",
+			userId: "ada",
+			displayName: "Ada",
+			selection: presenceSelection(1, 2),
+		});
+	});
+
+	it("broadcasts presence updates only to watchers", async () => {
+		const session = testSocketSession({ wantsPresence: true });
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(1, 2),
+			}),
+		);
+
+		expect(socketService.broadcastPresenceToWatchers).toHaveBeenCalledWith(
+			"entry-1",
+			"test",
+			{
+				type: "presence_updated",
+				presenceId: "test",
+				entryId: "entry-1",
+				userId: "user-1",
+				displayName: "User",
+				selection: presenceSelection(1, 2),
+			},
+		);
+	});
+
+	it("broadcasts a clear when a client clears its presence", async () => {
+		const session = testSocketSession({ wantsPresence: true });
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(1, 2),
+			}),
+		);
+		await service.handleSocketMessage(
+			JSON.stringify({ type: "presence_clear" }),
+		);
+
+		expect(socketService.broadcastPresenceToWatchers).toHaveBeenCalledWith(
+			"entry-1",
+			"test",
+			{
+				type: "presence_cleared",
+				presenceId: "test",
+			},
+		);
+	});
+
+	it("clears presence when a socket disconnects after publishing", async () => {
+		const session = testSocketSession({ wantsPresence: true });
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		await service.handleSocketMessage(
+			JSON.stringify({
+				type: "presence_update",
+				entryId: "entry-1",
+				selection: presenceSelection(1, 2),
+			}),
+		);
+		service.handleSocketDisconnect();
+
+		expect(socketService.broadcastPresenceToWatchers).toHaveBeenCalledWith(
+			"entry-1",
+			"test",
+			{
+				type: "presence_cleared",
+				presenceId: "test",
+			},
+		);
+	});
+
+	it("does not broadcast a presence clear when the socket never published", async () => {
+		const session = testSocketSession();
+		const socketService = socketServiceMock(session);
+		const service = await createControlService(socketService);
+
+		service.handleSocketDisconnect();
+
+		expect(socketService.broadcastPresenceToWatchers).not.toHaveBeenCalled();
+	});
+
+	it("broadcasts the charged bytes and the reclaimed bytes for an unlimited vault", async () => {
+		vi.useFakeTimers();
+		const socket = socketServiceMock();
+		const { engine, upload } = await createTestEngine({ socketGateway: socket, blobGracePeriodMs: 1 });
+		const service = createCoordinatorApi(engine);
+		await service.applyVaultPolicy(author.vaultId, { ...DEFAULT_TEST_LIMITS, maxFileSizeBytes: 0, storageLimitBytes: 0 });
+		expect(socket.broadcastPolicyUpdated).toHaveBeenCalledWith({
+			policy: { maxFileSizeBytes: 0, storageLimitBytes: 0 },
+			storageStatus: { storageUsedBytes: 0, storageLimitBytes: 0 },
+		});
+		await upload("unlimited", 50_000_000);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(socket.broadcastStorageStatus).toHaveBeenLastCalledWith({
+			storageStatus: { storageUsedBytes: 50_000_000, storageLimitBytes: 0 },
+		});
+		await service.runGc(author.vaultId);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(socket.broadcastStorageStatus).toHaveBeenLastCalledWith({
+			storageStatus: { storageUsedBytes: 0, storageLimitBytes: 0 },
+		});
+	});
+
+	it("reports a successful history purge even when the object store needs a retry", async () => {
+		const session = testSocketSession();
+		const { engine, upload, objects, blobStorage } = await createTestEngine();
+		const service = createCoordinatorApi(engine);
+		await upload("blob", 10);
+		await engine.entries.commit(session, { mutations: [
+			{ entryId: "entry", mutationId: "m1", baseRevision: 0, op: "upsert", blobId: "blob", encryptedMetadata: "meta" },
+			{ entryId: "entry", mutationId: "m2", baseRevision: 1, op: "delete", blobId: null, encryptedMetadata: "deleted" },
+		] });
+		blobStorage.deleteMany.mockRejectedValueOnce(new Error("object store unavailable"));
+		await expect(service.purgeDeletedEntries(session, {
+			type: "purge_deleted_entries", requestId: "purge", entries: [{ entryId: "entry", revision: 2 }],
+		})).resolves.toEqual({
+			message: { type: "deleted_entries_purged", requestId: "purge", results: [{ entryId: "entry", status: "accepted" }] },
+			candidateBlobIds: ["blob"],
+		});
+		expect(objects.size).toBe(1);
+		await service.runGc(session.vaultId);
+		expect(objects.size).toBe(0);
+	});
+
+	it("ignores socket close callbacks and late alarms after purging a vault", async () => {
+		const socket = socketServiceMock();
+		const { engine, sqlite, upload, objects } = await createTestEngine({ socketGateway: socket });
+		const service = createCoordinatorApi(engine);
+		await upload("orphan", 100);
+		let closing: Promise<void> | undefined;
+		vi.mocked(socket.closeAllSockets).mockImplementation(() => { closing = service.handleSocketClose(); });
+		await service.purgeVault(author.vaultId);
+		await closing;
+		expect(socket.closeAllSockets).toHaveBeenCalledWith(4403, "vault deleted");
+		expect(objects.size).toBe(0);
+		expect(sqlite.cursorStore.readVaultId()).toBeNull();
+		sqlite.sqlite.close();
+		await service.handleSocketClose();
+		await service.handleAlarm();
+	});
+});
+
+function presenceSelection(line: number, ch: number) {
+	return {
+		anchor: { line, ch },
+		head: { line, ch },
+	};
+}
