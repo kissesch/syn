@@ -1,6 +1,10 @@
+import { revisionContent } from "../../domain/replication/projections";
+import { decodeId, type StoredId } from "../../../db/do/uuid";
+import { retireUnpinnedObjects } from "./retire-objects";
+import { GC_BATCH_SIZE } from "../../domain/blobs/gc-policy";
 import type { EntryVersionCaptureReason } from "../../domain/replication/types";
 import type { EntryVersionRecord } from "../../domain/replication/revision";
-import { and, eq, gt, lte, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, sql } from "drizzle-orm";
 
 import * as doSchema from "../../../db/do";
 import type { EntryVersionPageCursor } from "../../domain/replication/types";
@@ -8,7 +12,7 @@ import type {
 	EntryVersionSummary,
 	RestoreSource,
 } from "../../domain/replication/projections";
-import type { CoordinatorStorageHandle } from "./storage-handle";
+import { runChanges, type CoordinatorStorageHandle } from "./storage-handle";
 
 export class CoordinatorEntryVersionStore {
 	constructor(private readonly handle: CoordinatorStorageHandle) {}
@@ -19,55 +23,35 @@ export class CoordinatorEntryVersionStore {
 		now: number,
 		limit: number,
 	): EntryVersionSummary[] {
-		const rows = this.handle
-			.exec<{
-				version_id: string;
-				source_revision: number;
-				op_type: string;
-				blob_id: string | null;
-				encrypted_metadata: string;
-				reason: string;
-				captured_at: number;
-			}>(
-				`
-				SELECT
-					version_id,
-					source_revision,
-					op_type,
-					blob_id,
-					encrypted_metadata,
-					reason,
-					captured_at
-				FROM entry_versions
-				WHERE entry_id = ?
-					AND expires_at > ?
-					AND (
-						? IS NULL
-						OR captured_at < ?
-						OR (captured_at = ? AND version_id < ?)
-					)
-				ORDER BY captured_at DESC, version_id DESC
-				LIMIT ?
-				`,
-				entryId,
-				now,
-				before?.capturedAt ?? null,
-				before?.capturedAt ?? null,
-				before?.capturedAt ?? null,
-				before?.versionId ?? null,
-				limit,
-			)
-			.toArray();
-
-		return rows.map((row) => ({
-			versionId: row.version_id,
-			sourceRevision: Number(row.source_revision),
-			op: row.op_type as EntryVersionSummary["op"],
-			blobId: row.blob_id,
-			encryptedMetadata: row.encrypted_metadata,
-			reason: row.reason as EntryVersionCaptureReason,
-			capturedAt: Number(row.captured_at),
-		}));
+		const versions = doSchema.entryVersions;
+		return this.handle.db.select({
+			versionId: versions.versionId,
+			sourceRevision: versions.sourceRevision,
+			op: versions.opType,
+			blobId: versions.blobId,
+			encryptedMetadata: versions.encryptedMetadata,
+			kind: doSchema.blobs.kind,
+			sizeBytes: doSchema.blobs.sizeBytes,
+			reason: versions.reason,
+			capturedAt: versions.capturedAt,
+		})
+			.from(versions)
+			.leftJoin(doSchema.blobs, eq(versions.blobId, doSchema.blobs.blobId))
+			.where(and(
+				eq(versions.entryId, entryId),
+				gt(versions.expiresAt, now),
+				before ? sql`(${versions.capturedAt}, ${versions.versionId}) <
+					(${before.capturedAt}, ${sql.param(before.versionId, versions.versionId)})` : undefined,
+			))
+			.orderBy(desc(versions.capturedAt), desc(versions.versionId))
+			.limit(limit)
+			.all()
+			.map(({ kind, sizeBytes, ...row }) => ({
+				...row,
+				...revisionContent(row.op === "delete" ? null : row.blobId, kind, sizeBytes),
+				op: row.op as EntryVersionSummary["op"],
+				reason: row.reason as EntryVersionCaptureReason,
+			}));
 	}
 
 	readRestoreSource(
@@ -91,8 +75,9 @@ export class CoordinatorEntryVersionStore {
 	}
 
 	insertEntryVersion(input: EntryVersionRecord): boolean {
-		const inserted = this.handle.db
-			.insert(doSchema.entryVersions)
+		const { entryVersions } = doSchema;
+		const insert = this.handle.db
+			.insert(entryVersions)
 			.values({
 				versionId: input.versionId,
 				entryId: input.entryId,
@@ -107,12 +92,13 @@ export class CoordinatorEntryVersionStore {
 				createdByUserId: input.createdByUserId,
 				createdByLocalVaultId: input.createdByLocalVaultId,
 			})
-			.onConflictDoNothing()
-			.returning({ versionId: doSchema.entryVersions.versionId })
-			.get();
-
-		return inserted !== undefined;
+			// A version ID collision does not prove that this bucket has a snapshot.
+			.onConflictDoNothing({
+				target: [entryVersions.entryId, entryVersions.reason, entryVersions.bucketStartMs],
+			});
+		return runChanges(this.handle, insert) === 1;
 	}
+
 	hasRestorableHistory(entryId: string, now: number): boolean {
 		return (
 			this.handle.db
@@ -130,29 +116,16 @@ export class CoordinatorEntryVersionStore {
 				.get() !== undefined
 		);
 	}
-	listBlobIds(entryId: string): string[] {
-		return this.handle.db
-			.selectDistinct({ blobId: doSchema.entryVersions.blobId })
-			.from(doSchema.entryVersions)
-			.where(
-				and(
-					eq(doSchema.entryVersions.entryId, entryId),
-					isNotNull(doSchema.entryVersions.blobId),
-				),
-			)
-			.all()
-			.flatMap((row) => (row.blobId === null ? [] : [row.blobId]));
-	}
 	deleteEntryVersions(entryId: string): void {
-		this.handle.db
-			.delete(doSchema.entryVersions)
-			.where(eq(doSchema.entryVersions.entryId, entryId))
-			.run();
+		const { entryVersions } = doSchema;
+		this.handle.db.delete(entryVersions).where(eq(entryVersions.entryId, entryId)).run();
 	}
-	expireEntryVersions(now: number): void {
-		this.handle.db
-			.delete(doSchema.entryVersions)
-			.where(lte(doSchema.entryVersions.expiresAt, now))
-			.run();
+	expireEntryVersions(now: number, limit = GC_BATCH_SIZE): void {
+		const removed = this.handle.db.all<{ blob_id: StoredId | null }>(
+			sql`DELETE FROM entry_versions WHERE rowid IN (
+				SELECT rowid FROM entry_versions WHERE expires_at <= ${now} ORDER BY expires_at LIMIT ${limit}
+			) RETURNING blob_id`,
+		);
+		retireUnpinnedObjects(this.handle, removed.flatMap(row => row.blob_id ? [decodeId(row.blob_id)] : []), now);
 	}
 }

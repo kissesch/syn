@@ -1,6 +1,7 @@
 import { env, exports as workerExports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 
+import { encodeId } from "../../src/server/db/do/uuid";
 import { createCommunityApp } from "../../src/deploy/targets/cloudflare-community/worker";
 import { createApiRequest, createTestApiClient, uniqueId, type TestAccount } from "./api-client";
 
@@ -14,13 +15,11 @@ type JsonRequestResult<T> = {
 
 type CoordinatorStateLimits = {
 	storageLimitBytes?: number;
-	maxFileSizeBytes?: number;
 	versionHistoryRetentionDays?: number;
 };
 
 const DEFAULT_COORDINATOR_STATE_LIMITS = {
 	storageLimitBytes: 1_000_000_000,
-	maxFileSizeBytes: 10_000_000,
 	versionHistoryRetentionDays: 1,
 };
 
@@ -40,19 +39,16 @@ export async function initializeCoordinatorState(
 				id,
 				vault_id,
 				storage_limit_bytes,
-				max_file_size_bytes,
 				version_history_retention_days
 			)
-			VALUES (1, ?, ?, ?, ?)
+			VALUES (1, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				vault_id = excluded.vault_id,
 				storage_limit_bytes = excluded.storage_limit_bytes,
-				max_file_size_bytes = excluded.max_file_size_bytes,
 				version_history_retention_days = excluded.version_history_retention_days
 			`,
-			vaultId,
+			encodeId(vaultId),
 			resolvedLimits.storageLimitBytes,
-			resolvedLimits.maxFileSizeBytes,
 			resolvedLimits.versionHistoryRetentionDays,
 		);
 	});

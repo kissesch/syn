@@ -1,3 +1,4 @@
+import { testId } from "../../../../../test/helpers/uuid";
 import { createTestRuntime } from "../../../../../test/helpers/engine-runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SyncAccessSnapshot } from "../../domain/access/decisions";
@@ -29,7 +30,10 @@ async function setup(isSyncPaused = () => false) {
 		session: testSession({ userId, accessVersion: 1 }),
 	}));
 	const sockets = createMockCoordinatorSocketService({
-		listSocketSessions: () => [...sessions],
+		listSocketSessions: () => sessions.map(record => ({
+			...record,
+			close: (code, reason) => sockets.closeSocket(record.connectionId, code, reason),
+		})),
 		closeSocket: vi.fn((id) => {
 			const index = sessions.findIndex((session) => session.connectionId === id);
 			if (index >= 0) sessions.splice(index, 1);
@@ -45,7 +49,7 @@ async function setup(isSyncPaused = () => false) {
 		},
 	};
 }
-const member = { vaultId: "vault-1", userId: "member", accessVersion: 1 };
+const member = { vaultId: testId("vault-1"), userId: "member", accessVersion: 1 };
 
 describe("coordinator-local sync access", () => {
 	it("authorizes messages and reconnects without D1 reads", async () => {
@@ -60,7 +64,7 @@ describe("coordinator-local sync access", () => {
 		const { service, setSnapshot, sockets, create, readSnapshot } = await setup();
 		service.require(member);
 		setSnapshot({ grants: [{ userId: "member", accessVersion: 2 }] });
-		await service.refresh("vault-1");
+		await service.refresh(testId("vault-1"));
 		expect(sockets.closeSocket).toHaveBeenCalledExactlyOnceWith("member", 1012, "vault access changed; reconnect");
 		expect(() => service.require(member)).toThrow("This sync session is no longer authorized");
 		expect(() => service.require({ ...member, userId: "owner" })).not.toThrow();
@@ -96,7 +100,7 @@ describe("coordinator-local sync access", () => {
 	it("keeps old versions blocked through regrant and prunes after their token lifetime", async () => {
 		const { clock, service, setSnapshot, store, readSnapshot } = await setup();
 		setSnapshot({ grants: [{ userId: "member", accessVersion: 3 }] });
-		await service.refresh("vault-1");
+		await service.refresh(testId("vault-1"));
 		expect(() => service.require(member)).toThrow("This sync session is no longer authorized");
 		expect(() => service.require({ ...member, accessVersion: 3 })).not.toThrow();
 		clock.advanceTo(1_119_999);
@@ -114,7 +118,7 @@ describe("coordinator-local sync access", () => {
 		// No DO timer or D1 poll: a subscription notification initiates the change.
 		service.require(member);
 		expect(readSnapshot).not.toHaveBeenCalled();
-		await service.refresh("vault-1");
+		await service.refresh(testId("vault-1"));
 		expect(sockets.closeSocket).toHaveBeenCalledTimes(2);
 		expect(service.authorizeVerified(member)).toMatchObject({ code: "sharing_suspended" });
 		expect(create().authorizeVerified(member)).toMatchObject({ code: "sharing_suspended" });
@@ -124,7 +128,7 @@ describe("coordinator-local sync access", () => {
 
 		// Renewal removes the vault-wide block while retaining revoked members.
 		setSnapshot({ suspended: false, grants: [{ userId: "member", accessVersion: 2 }] });
-		await service.refresh("vault-1");
+		await service.refresh(testId("vault-1"));
 		expect(() => service.require({ ...member, userId: "owner" })).not.toThrow();
 		expect(() => service.require(member)).toThrow("This sync session is no longer authorized");
 		expect(store.readRevocations()).toEqual([
@@ -135,11 +139,11 @@ describe("coordinator-local sync access", () => {
 	it("retains successful revocations when a later refresh fails and can retry", async () => {
 		const { service, setSnapshot, readSnapshot, create } = await setup();
 		setSnapshot({ grants: [{ userId: "member", accessVersion: 2 }] });
-		await service.refresh("vault-1");
+		await service.refresh(testId("vault-1"));
 		readSnapshot.mockRejectedValueOnce(new Error("D1 unavailable"));
-		await expect(service.refresh("vault-1")).rejects.toThrow("D1 unavailable");
+		await expect(service.refresh(testId("vault-1"))).rejects.toThrow("D1 unavailable");
 		expect(() => create().require(member)).toThrow("This sync session is no longer authorized");
-		await expect(service.refresh("vault-1")).resolves.toBeUndefined();
+		await expect(service.refresh(testId("vault-1"))).resolves.toBeUndefined();
 	});
 
 	it("rejects a prepared socket if access changes before native acceptance", async () => {
@@ -151,9 +155,11 @@ describe("coordinator-local sync access", () => {
 					service.require(member);
 					return {
 						sub: member.userId,
+						sid: "login",
+						socketExp: Math.floor(clock.now() / 1000) + 900,
 						vaultId: member.vaultId,
 						accessVersion: member.accessVersion,
-						localVaultId: "local-1",
+						localVaultId: testId("local-1"),
 						displayName: "Member",
 						scope: "vault:sync",
 						iat: Math.floor(clock.now() / 1000),
@@ -164,7 +170,7 @@ describe("coordinator-local sync access", () => {
 			{
 				ensureVaultState: async () => {
 					setSnapshot({ grants: [{ userId: "member", accessVersion: 2 }] });
-					await service.refresh("vault-1");
+					await service.refresh(testId("vault-1"));
 				},
 			},
 			{ scheduleSummaryFlush: async () => {} },
@@ -174,7 +180,7 @@ describe("coordinator-local sync access", () => {
 				accessVersion: session.accessVersion ?? 1,
 			}),
 		);
-		const prepared = await connectionService.prepareSocketSession("token", "vault-1");
+		const prepared = await connectionService.prepareSocketSession("token", testId("vault-1"));
 		expect(() => connectionService.assertSessionAccess(prepared)).toThrow(
 			"This sync session is no longer authorized",
 		);
@@ -192,8 +198,8 @@ describe("coordinator-local sync access", () => {
 		vi.spyOn(store, "deleteRevocation").mockImplementationOnce(() => {
 			throw new Error("storage unavailable");
 		});
-		await expect(service.refresh("vault-1")).rejects.toThrow("storage unavailable");
+		await expect(service.refresh(testId("vault-1"))).rejects.toThrow("storage unavailable");
 		expect(() => service.require(member)).toThrow("This sync session is no longer authorized");
-		await expect(service.refresh("vault-1")).resolves.toBeUndefined();
+		await expect(service.refresh(testId("vault-1"))).resolves.toBeUndefined();
 	});
 });

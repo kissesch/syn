@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { testId } from "./uuid";
 import type { EngineRuntime } from "../../src/server/engine/application/ports/runtime";
 
 export function createTestRuntime(start = 100) {
@@ -5,8 +7,9 @@ export function createTestRuntime(start = 100) {
 	let id = 0;
 	const pending = new Set<{ at: number; fire(): void }>();
 	const runtime: EngineRuntime = {
+		createSha256: () => createHash("sha256"),
 		now: () => time,
-		newId: () => `test-id-${++id}`,
+		newId: () => testId(`test-id-${++id}`),
 		scheduleTimer(fire, delay) {
 			const timer = { at: time + delay, fire };
 			pending.add(timer);

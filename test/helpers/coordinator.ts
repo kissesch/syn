@@ -1,3 +1,4 @@
+import { testId } from "./uuid";
 import { vi } from "vitest";
 
 import type { SocketSession } from "../../src/server/engine";
@@ -10,10 +11,13 @@ export function testSocketSession(
 	overrides: Partial<SocketSession> = {},
 ): SocketSession {
 	return {
+		client: { type: "cli", version: "0.1.0" },
 		userId: "user-1",
-		vaultId: "vault-1",
-		localVaultId: "local-vault-1",
+		vaultId: testId("vault-1"),
+		localVaultId: testId("local-vault-1"),
 		displayName: "User",
+		sid: "sid-1",
+		authExpiresAt: Number.MAX_SAFE_INTEGER,
 		wantsStorageStatus: false,
 		wantsPresence: false,
 		presenceEntryId: null,
@@ -51,6 +55,7 @@ export function createMockCoordinatorSocketService(
 		listSocketSessions: vi.fn(() => []),
 		attachSocketSession: vi.fn(),
 		sendSocketMessage: vi.fn(() => true),
+		sendSocketBinary: vi.fn(() => true),
 		broadcastStorageStatus: vi.fn(),
 		broadcastPolicyUpdated: vi.fn(),
 		broadcastPresenceToWatchers: vi.fn(),

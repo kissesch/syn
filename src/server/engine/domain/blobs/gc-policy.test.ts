@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-
-import {
-	decideBlobCollection,
-	decidePendingDelete,
-	earliestGcDeadline,
-	isBlobPinned,
-} from "./gc-policy";
+import { decideBlobCollection } from "./gc-policy";
 
 describe("blob GC policy", () => {
 	it("retains live blobs even when they have no references", () => {
@@ -58,58 +52,21 @@ describe("blob GC policy", () => {
 		});
 	});
 
-	it("marks an unreferenced live blob pending delete immediately", () => {
-		expect(
-			decidePendingDelete(
-				{
-					state: "live",
-					deleteAfter: 10,
-					hasCurrentReference: false,
-					hasRetainedHistory: false,
-				},
-				5,
-			),
-		).toEqual({ kind: "mark_pending_delete", deleteAfter: 5 });
-	});
-
-	it("does not mark staged or referenced blobs pending delete", () => {
-		expect(
-			decidePendingDelete(
-				{
-					state: "staged",
-					deleteAfter: 10,
-					hasCurrentReference: false,
-					hasRetainedHistory: false,
-				},
-				5,
-			),
-		).toEqual({ kind: "retain", reason: "staged" });
-		expect(
-			decidePendingDelete(
-				{
-					state: "live",
-					deleteAfter: null,
-					hasCurrentReference: true,
-					hasRetainedHistory: false,
-				},
-				5,
-			),
-		).toEqual({ kind: "retain", reason: "current_reference" });
-	});
-
-	it("selects the earliest deadline and keeps due work schedulable", () => {
-		expect(earliestGcDeadline([2, 8, 4], 3)).toBe(3);
-		expect(earliestGcDeadline([4, 8], 3)).toBe(4);
-		expect(earliestGcDeadline([1, 2], 3)).toBe(3);
-		expect(earliestGcDeadline([], 3)).toBeNull();
-	});
-
-	it.each([
-		{ hasCurrentReference: false, hasRetainedHistory: false, pinned: false },
-		{ hasCurrentReference: true, hasRetainedHistory: false, pinned: true },
-		{ hasCurrentReference: false, hasRetainedHistory: true, pinned: true },
-		{ hasCurrentReference: true, hasRetainedHistory: true, pinned: true },
-	])("pins ciphertext according to references: %j", ({ pinned, ...facts }) => {
-		expect(isBlobPinned(facts)).toBe(pinned);
+	it("only the retry cutoff admits a previously claimed object, and both pins still apply", () => {
+		const facts = {
+			state: "deleting" as const,
+			deleteAfter: 10,
+			hasCurrentReference: false,
+			hasRetainedHistory: false,
+		};
+		expect(decideBlobCollection(facts, 11).kind).toBe("retained");
+		expect(decideBlobCollection(facts, 11, 9).kind).toBe("retained");
+		expect(decideBlobCollection(facts, 5, 10).kind).toBe("collectible");
+		expect(decideBlobCollection({ ...facts, deleteAfter: null }, 11, 11).kind).toBe("retained");
+		expect(decideBlobCollection({ ...facts, hasCurrentReference: true }, 11, 11).kind).toBe("retained");
+		expect(decideBlobCollection({ ...facts, hasRetainedHistory: true }, 11, 11).kind).toBe("retained");
+		for (const state of ["pending_delete", "staged"] as const) {
+			expect(decideBlobCollection({ ...facts, state }, 5, 10).kind).toBe("retained");
+		}
 	});
 });

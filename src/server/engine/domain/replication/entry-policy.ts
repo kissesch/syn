@@ -1,8 +1,8 @@
-import type { CurrentEntry, EntryVersionCapture, CommittedEntry } from "./revision";
+import { metadataEnvelope } from "./metadata-envelope";
+import type { PublicationStatus } from "../blobs/access-policy";
+import { captureEntryHistory, type MutationOrigin } from "./history-policy";
+import { revisionConflict, type CurrentEntry, type EntryVersionCapture, type CommittedEntry, type MutationHead } from "./revision";
 import type { CommitMutationAcceptedBatchResult, CommitMutationRejectedBatchResult, EntryAuthor, Mutation } from "./types";
-
-export const AUTO_ENTRY_VERSION_BUCKET_MS = 5 * 60 * 1000;
-
 
 export type EntryMutationDecision =
 	| CommitMutationRejectedBatchResult
@@ -12,26 +12,27 @@ export type EntryMutationDecision =
 			entry: CommittedEntry;
 			history: EntryVersionCapture | null;
 			result: CommitMutationAcceptedBatchResult;
+			promoteWholeId: string | null;
 			releasedBlobId: string | null;
 	  };
 
 type MutationFacts = {
 	mutation: Mutation;
 	current: CurrentEntry | null;
-	blob: "available" | "missing_object" | "missing_row";
+	blob: PublicationStatus;
 	cursor: number;
 	author: EntryAuthor;
 	now: number;
 	versionExpiresAt: number;
-	forcedHistoryBefore: "before_restore" | null;
+	origin: MutationOrigin;
 };
 
-export function resolveMutationRevision(
+export function resolveMutationReplay(
 	mutation: Mutation,
-	current: CurrentEntry | null,
+	current: MutationHead | null,
 	duplicate: boolean,
 ): Exclude<EntryMutationDecision, { status: "apply" }> | null {
-	const { entryId, baseRevision, mutationId } = mutation;
+	const { entryId, mutationId } = mutation;
 	const rejected = { status: "rejected", entryId, mutationId } as const;
 	if (duplicate) {
 		return { ...rejected, code: "duplicate_mutation_id", message: `duplicate mutation id ${mutationId} in batch` };
@@ -42,28 +43,42 @@ export function resolveMutationRevision(
 			result: { status: "accepted", entryId, mutationId, revision: current.revision, cursor: current.updatedSeq },
 		};
 	}
-	const previousRevision = current?.revision ?? 0;
-	if (previousRevision !== baseRevision) {
-		return {
-			...rejected, code: "stale_revision", expectedBaseRevision: previousRevision, receivedBaseRevision: baseRevision,
-			message: `expected base revision ${previousRevision} but received ${baseRevision}`,
-		};
-	}
 	return null;
 }
 
+export function rejectStaleMutation(
+	mutation: Mutation,
+	current: CurrentEntry | null,
+): CommitMutationRejectedBatchResult | null {
+	const conflict = revisionConflict(current, mutation.baseRevision);
+	return conflict && { ...conflict, entryId: mutation.entryId, mutationId: mutation.mutationId };
+}
+
 export function decideNewEntryMutation(input: MutationFacts): Exclude<EntryMutationDecision, { status: "replayed" }> {
-	const { current, mutation, author, now } = input;
-	const { entryId, mutationId } = mutation;
+	const { entryId, mutationId, op, blobId } = input.mutation;
 	const rejected = { status: "rejected", entryId, mutationId } as const;
-	const deleted = mutation.op === "delete";
-	const blobId = deleted ? null : mutation.blobId;
-	if (blobId && input.blob === "missing_object") {
+	// A legacy edit cannot replace a revision whose metadata it cannot authenticate.
+	if (input.current && metadataEnvelope(input.current.encryptedMetadata) !== "legacy") {
+		return { ...rejected, code: "commit_failed", message: "this revision requires sync v3" };
+	}
+	if (op === "upsert" && blobId && input.blob === "missing_object") {
 		return { ...rejected, code: "blob_not_found", message: `blob ${blobId} is not available` };
 	}
-	if (blobId && input.blob === "missing_row") {
+	if (op === "upsert" && blobId && input.blob === "missing_row") {
 		return { ...rejected, code: "blob_not_staged", message: `blob ${blobId} was not staged` };
 	}
+	return planEntryChange(input, { replay: "entry", promoteWhole: input.blob !== "already_live" });
+}
+
+/** Both protocols share revision, cursor and history rules after authorization. */
+export function planEntryChange(
+	input: Omit<MutationFacts, "blob">,
+	{ replay, promoteWhole }: { replay: "entry" | "receipt"; promoteWhole: boolean },
+): Extract<EntryMutationDecision, { status: "apply" }> {
+	const { current, mutation, author, now } = input;
+	const { entryId, mutationId } = mutation;
+	const deleted = mutation.op === "delete";
+	const blobId = deleted ? null : mutation.blobId;
 	const entry: CommittedEntry = {
 		entryId,
 		revision: mutation.baseRevision + 1,
@@ -74,48 +89,16 @@ export function decideNewEntryMutation(input: MutationFacts): Exclude<EntryMutat
 		updatedAt: now,
 		updatedByUserId: author.userId,
 		updatedByLocalVaultId: author.localVaultId,
-		lastMutationId: mutationId,
+		lastMutationId: replay === "entry" ? mutationId : null,
 	};
 	return {
 		status: "apply",
 		entry,
-		history: captureHistory(input, entry),
+		history: captureEntryHistory(current, entry, input.origin, input.versionExpiresAt),
 		result: { status: "accepted", entryId, mutationId, revision: entry.revision, cursor: entry.updatedSeq },
+		promoteWholeId: promoteWhole ? blobId : null,
 		releasedBlobId: current && current.blobId !== blobId ? current.blobId : null,
 	};
-}
-
-function captureHistory(input: MutationFacts, entry: CommittedEntry): EntryVersionCapture | null {
-	if (!input.current) return null;
-	const reason = entry.deleted ? "before_delete" : input.forcedHistoryBefore ?? "auto";
-	const image = reason === "auto" ? entry : input.current;
-	return {
-		entryId: entry.entryId,
-		sourceRevision: image.revision,
-		opType: image.deleted ? "delete" : "upsert",
-		blobId: image.blobId,
-		encryptedMetadata: image.encryptedMetadata,
-		reason,
-		bucketStartMs: reason === "auto"
-			? Math.floor(input.now / AUTO_ENTRY_VERSION_BUCKET_MS) * AUTO_ENTRY_VERSION_BUCKET_MS
-			: null,
-		createdAt: input.now,
-		expiresAt: input.versionExpiresAt,
-		createdByUserId: input.author.userId,
-		createdByLocalVaultId: input.author.localVaultId,
-	};
-}
-
-export function isRestorePayloadCompatible(input: {
-	targetOp: "upsert" | "delete";
-	targetBlobId: string | null;
-	restoreOp: "upsert" | "delete";
-	restoreBlobId: string | null;
-}): boolean {
-	return (
-		input.targetOp === input.restoreOp &&
-		input.targetBlobId === input.restoreBlobId
-	);
 }
 
 export type DeletedEntryPurgeDecision =

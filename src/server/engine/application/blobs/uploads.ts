@@ -1,26 +1,25 @@
+import { canReadBlob } from "./references";
+import { enqueueBlobDeletion } from "./lifecycle";
+import type { VaultActivity } from "../vault/activity";
 import type { BlobOperationLocks } from "./operation-locks";
 import { SyncCoordinatorApplicationError } from "../errors";
 import { STAGED_BLOB_STALE_MS } from "../../domain/blobs/model";
-import { decideBlobStage, type BlobStageDecision } from "../../domain/blobs/policy";
-import { isBlobPinned } from "../../domain/blobs/gc-policy";
-import { accountForDeletedBlobs } from "./accounting";
-import type { CoordinatorStores } from "../ports/unit-of-work";
-import type { BlobObjectKeyBuilder, BlobObjectRepository } from "../ports/blob-objects";
-import type { CoordinatorUnitOfWork } from "../ports/unit-of-work";
+import { decideV2BlobStage, type BlobStageDecision } from "../../domain/blobs/policy";
+import { isBlobPinned } from "../../domain/blobs/lifecycle";
+import type { CoordinatorStores, CoordinatorUnitOfWork } from "../ports/unit-of-work";
 import type { SyncTokenVerifier } from "../ports/token-verifier";
 import type { VaultConnections } from "../ports/session";
 import type { BlobGc } from "./gc";
 import type { StorageChangeNotifications } from "../ports/health-store";
 
 type Dependencies = {
+	activity: VaultActivity;
 	blobLocks: BlobOperationLocks;
 	now: () => number;
 	syncTokenService: SyncTokenVerifier;
-	unitOfWork: CoordinatorUnitOfWork<"blobs" | "blobReferences" | "state">;
-	gc: Pick<BlobGc, "scheduleAt">;
+	unitOfWork: CoordinatorUnitOfWork<"blobs" | "blobReferences" | "state" | "maintenance">;
+	gc: Pick<BlobGc, "reclaimForReservation" | "wake">;
 	socketService: Pick<VaultConnections, "closeAllSockets">;
-	blobRepository: BlobObjectRepository;
-	objectKeyBuilder: BlobObjectKeyBuilder;
 	blobGracePeriodMs: number;
 	healthService: StorageChangeNotifications;
 };
@@ -32,69 +31,95 @@ export function createBlobOperations(deps: Dependencies) {
 		blobId: string,
 		sizeBytes: number,
 	): Promise<void> {
-		await deps.syncTokenService.verifySyncToken(token, vaultId);
-
-		await deps.blobLocks.run([blobId], async () => {
+		async function reserveLocked() {
+			// A queued commit or quota cleanup may outlive the token.
+			await deps.syncTokenService.verifySyncToken(token, vaultId);
 			const now = deps.now();
-			const decision = deps.unitOfWork.run((stores) =>
-				stageBlobRecord(stores, blobId, sizeBytes, now, now + deps.blobGracePeriodMs),
-			);
-			if (decision.kind === "rejected") throwBlobStageError(blobId, decision);
+			const deadline = now + deps.blobGracePeriodMs;
+			return deps.unitOfWork.run(stores => {
+				if (deps.activity.isClosed) throw new SyncCoordinatorApplicationError("not_found");
+				const session = assertVault(vaultId, stores.state);
+				const decision = stageBlobRecord(stores, blobId, sizeBytes, now, deadline, session);
+				if (decision.kind !== "staged") return decision;
+				const wake = stores.maintenance.enqueueEarlier("blob_gc", deadline, now);
+				return { kind: "staged" as const, wake };
+			});
+		}
 
-			if (decision.kind === "sync_paused") {
-				deps.socketService.closeAllSockets(1013, "sync paused for vault repair");
-				throw syncPausedError();
-			}
-
-			await deps.gc.scheduleAt(now + deps.blobGracePeriodMs, now);
+		async function reserve(waited: boolean) {
+			const result = await deps.blobLocks.run([blobId], reserveLocked);
+			if (result.kind !== "staged") return { ...result, waited };
+			if (result.wake) await deps.gc.wake(vaultId);
 			deps.healthService.notifyStorageStatusChanged();
-		});
+			return result;
+		}
+
+		// Release admission and the key lock before requesting a drain. Requests
+		// admitted after a pause have already seen the reclaimed bytes.
+		let result = await deps.activity.run(reserve);
+		if (result.kind === "rejected" && result.code === "quota_exceeded" &&
+			!result.waited && sizeBytes <= result.storageLimitBytes) {
+			await deps.gc.reclaimForReservation(sizeBytes);
+			result = await deps.activity.run(reserve);
+		}
+		if (result.kind === "rejected") throwBlobStageError(blobId, result);
+		if (result.kind === "sync_paused") {
+			deps.socketService.closeAllSockets(1013, "sync paused for vault repair");
+			throw syncPausedError();
+		}
 	}
 
-	/** Internal compensation for an already authenticated upload. Revalidating the
-	 * client's short-lived token here would prevent cleanup after slow transfers. */
-	async function abortStagedBlob(vaultId: string, blobId: string): Promise<void> {
-		if (deps.unitOfWork.stores.state.readVaultId() !== vaultId) {
-			throw new SyncCoordinatorApplicationError("vault_mismatch");
+	function assertVault(vaultId: string, state = deps.unitOfWork.stores.state) {
+		const stored = state.readSessionState();
+		if (stored === null) {
+			throw new SyncCoordinatorApplicationError("sync_state_uninitialized", {
+				message: "vault sync state is not initialized",
+			});
 		}
-		// Another attempt may already have stored this object or still be uploading.
-		// Keep its row, quota reservation, and grace deadline until GC can delete
-		// the unreferenced object and its record together.
-		const blob = deps.unitOfWork.stores.blobs.readBlob(blobId);
-		if (blob?.state === "staged" && blob.deleteAfter !== null) {
-			const now = deps.now();
-			await deps.gc.scheduleAt(Math.max(now, blob.deleteAfter), now);
+		if (stored.vaultId !== vaultId) throw new SyncCoordinatorApplicationError("vault_mismatch");
+		return stored;
+	}
+
+	function canRead(vaultId: string, blobId: string) {
+		const stores = deps.unitOfWork.stores;
+		if (deps.activity.isClosed) return false;
+		const session = stores.state.readSessionState();
+		if (session?.vaultId !== vaultId) return false;
+		if (session.syncPausedAt !== null) throw syncPausedError();
+		return canReadBlob(stores, blobId, deps.now());
+	}
+
+	async function abortStagedBlob(vaultId: string, blobId: string) {
+		assertVault(vaultId);
+		// The reservation and GC deadline were committed together. Retain the
+		// original grace period in case another upload attempt is in progress.
+		if (deps.unitOfWork.stores.blobs.readBlob(blobId)?.state === "staged") {
+			await deps.gc.wake(vaultId);
 		}
 	}
 
-	async function deleteBlob(
-		token: string | null | undefined,
-		vaultId: string,
-		blobId: string,
-	): Promise<void> {
+	async function deleteBlob(token: string | null | undefined, vaultId: string, blobId: string) {
 		await deps.syncTokenService.verifySyncToken(token, vaultId);
-		await deps.blobLocks.run([blobId], async () => {
-			if (deps.unitOfWork.stores.state.readSyncPause()) throw syncPausedError();
-			const now = deps.now();
-			const { blob, referenceFacts } = deps.unitOfWork.run((stores) => ({
-				blob: stores.blobs.readBlob(blobId),
-				referenceFacts: stores.blobReferences.read(blobId, now),
-			}));
-			if (blob && isBlobPinned(referenceFacts)) {
-				return;
-			}
-
-			await deps.blobRepository.delete(deps.objectKeyBuilder.blobObjectKey(vaultId, blobId));
-			if (blob) {
-				deps.unitOfWork.run((stores) => {
-					accountForDeletedBlobs(stores.state, stores.blobs.deleteBlobRecord(blobId));
-				});
-				await deps.healthService.scheduleSummaryFlush();
-				deps.healthService.notifyStorageStatusChanged();
-			}
+		deps.unitOfWork.run(stores => {
+			const session = assertVault(vaultId, stores.state);
+			if (session.syncPausedAt !== null) throw syncPausedError();
+			enqueueBlobDeletion(stores, blobId, deps.now());
 		});
+		await deps.gc.wake(vaultId);
 	}
-	return { stage: stageBlob, abort: abortStagedBlob, delete: deleteBlob };
+
+	return {
+		stage: stageBlob,
+		abort: abortStagedBlob,
+		canRead: (vaultId: string, blobId: string, token?: string | null) =>
+			deps.activity.run(async waited => {
+				// The public handler verified the token before calling the coordinator.
+				if (waited) await deps.syncTokenService.verifySyncToken(token, vaultId);
+				return canRead(vaultId, blobId);
+			}),
+		delete: (token: string | null | undefined, vaultId: string, blobId: string) =>
+			deps.activity.run(() => deleteBlob(token, vaultId, blobId)),
+	};
 }
 
 export function stageBlobRecord(
@@ -103,26 +128,24 @@ export function stageBlobRecord(
 	sizeBytes: number,
 	now: number,
 	deleteAfter: number,
+	session = stores.state.readSessionState(),
 ) {
-	const pause = stores.state.readSyncPause();
-	if (pause) return { kind: "sync_paused", reason: pause.reason } as const;
-	const blob = stores.blobs.readBlob(blobId);
-	if (!stores.state.readVaultId()) {
-		throw new SyncCoordinatorApplicationError("sync_state_uninitialized", {
-			message: "vault sync state is not initialized",
-		});
+	if (!session) throw new SyncCoordinatorApplicationError("sync_state_uninitialized");
+	if (session.syncPausedAt !== null) {
+		return { kind: "sync_paused", reason: session.syncPauseReason ?? "vault sync paused" } as const;
 	}
-	const limits = stores.state.readVaultLimits();
-	const decision = decideBlobStage({
+	const blob = stores.blobs.readBlob(blobId);
+	if (blob && (blob.kind !== "whole" || blob.ioUntil !== null)) {
+		return { kind: "rejected", code: "blob_already_live", sizeBytes } as const;
+	}
+	const decision = decideV2BlobStage({
 		blobId,
 		sizeBytes,
 		now,
 		staleAfterMs: STAGED_BLOB_STALE_MS,
 		existing: blob,
 		isPinned: blob ? isBlobPinned(stores.blobReferences.read(blobId, now)) : false,
-		storageUsedBytes: stores.state.readStorageUsedBytes(),
-		storageLimitBytes: limits.storageLimitBytes,
-		maxFileSizeBytes: limits.maxFileSizeBytes,
+		storage: session,
 	});
 	if (decision.kind === "sync_paused") stores.state.pauseSync(now, decision.reason);
 	if (decision.kind === "staged") {
@@ -141,12 +164,6 @@ function throwBlobStageError(
 	decision: Extract<BlobStageDecision, { kind: "rejected" }>,
 ): never {
 	switch (decision.code) {
-		case "file_too_large":
-			throw new SyncCoordinatorApplicationError("file_too_large", {
-				message: `blob exceeds maximum file size of ${decision.maxFileSizeBytes} bytes`,
-				maxFileSizeBytes: decision.maxFileSizeBytes,
-				sizeBytes: decision.sizeBytes,
-			});
 		case "blob_already_live":
 			throw new SyncCoordinatorApplicationError("blob_already_live", {
 				message: `blob ${blobId} is already live`,

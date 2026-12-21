@@ -1,7 +1,9 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import metadata from "../../../metadata.json";
 import type { SharingService } from "../modules/sharing";
 import { registerSharingRoutes } from "../modules/sharing";
+import { registerAccountRoutes, type AccountService } from "../modules/account";
 
 import type { AuthHttpHandler, SessionReader } from "../modules/auth";
 import { registerAuthPageRoutes, registerAuthRoutes } from "../modules/auth";
@@ -24,11 +26,14 @@ import { createRequireTrustedWriteOrigin } from "../platform/http/trusted-write-
 import { onError } from "./errors";
 
 export type AppDependencies = {
+	account: AccountService;
+	clearSessionCookies: (headers: Headers) => Promise<string[]>;
 	sharing: SharingService;
 	authHttpHandler: AuthHttpHandler;
 	sessionReader: SessionReader;
 	syncTokenIssuer: IssueSyncToken;
 	syncTokenRequestVerifier: CoordinatorRequestTokenVerifier;
+	transferVerifier: CoordinatorRequestTokenVerifier;
 	uploadBlob: UploadBlob;
 	downloadBlob: DownloadBlob;
 	coordinatorClient: CoordinatorClient;
@@ -49,8 +54,6 @@ export type AppConfig = {
 	adminToken?: string;
 };
 
-export type { VaultRecord } from "../modules/vault";
-
 export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 	const app = new Hono();
 
@@ -68,6 +71,7 @@ export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 		c.json({
 			ok: true,
 			service: "synch-api",
+			version: metadata.version,
 		}),
 	);
 	registerPluginVersionRoutes(app);
@@ -80,6 +84,12 @@ export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 		new URL(config.authBaseUrl).origin,
 		config.corsOrigin,
 	]);
+	registerAccountRoutes(app, {
+		account: deps.account,
+		clearSessionCookies: deps.clearSessionCookies,
+		sessionReader: deps.sessionReader,
+		requireTrustedWriteOrigin,
+	});
 	registerSharingRoutes(app, {
 		sharing: deps.sharing,
 		sessionReader: deps.sessionReader,
@@ -97,6 +107,7 @@ export function createApp(deps: AppDependencies, config: AppConfig): Hono {
 	});
 	registerCoordinatorProxyRoutes(app, {
 		syncTokenVerifier: deps.syncTokenRequestVerifier,
+		transferVerifier: deps.transferVerifier,
 		coordinatorClient: deps.coordinatorClient,
 	});
 	registerCoordinatorAdminRoutes(app, {

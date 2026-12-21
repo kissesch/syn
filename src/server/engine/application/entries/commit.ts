@@ -1,24 +1,25 @@
+import { commitBlobIds, preflightCommitReferences, type BlobExists, type CheckReference } from "../blobs/references";
 import type { BlobOperationLocks } from "../blobs/operation-locks";
-import type { BlobStore } from "../ports/blob-store";
 import type { ReportError } from "../ports/runtime";
-import { SyncCoordinatorApplicationError } from "../errors";
-import type { CoordinatorUnitOfWork } from "../ports/unit-of-work";
+import type { EntrySession } from "../ports/session";
+import type { CoordinatorStores, CoordinatorUnitOfWork } from "../ports/unit-of-work";
 import { enqueueCommitMaintenance, wakeCommittedMaintenance } from "../maintenance/jobs";
 import {
 	decideNewEntryMutation,
-	resolveMutationRevision,
+	rejectStaleMutation,
+	resolveMutationReplay,
 	type EntryMutationDecision,
 } from "../../domain/replication/entry-policy";
-import { persistMutation } from "./persist-mutation";
-import type { EntryAuthor, CommitMutationBatchResult, Mutation, CommitResult } from "../../domain/replication/types";
-
-const DAY_IN_MS = 24 * 60 * 60 * 1000;
-type CommitOptions = { forcedHistoryBefore?: "before_restore" | null };
+import { historyExpiry, type MutationOrigin } from "../../domain/replication/history-policy";
+import { createMutationBatch } from "./persist-mutation";
+import { planV2Commit, prepareV2Batch, type BatchItem } from "./commit-replay";
+import type { CommitMutationBatchResult, Mutation, CommitResult } from "../../domain/replication/types";
 
 type Dependencies = {
 	blobLocks: BlobOperationLocks;
-	unitOfWork: CoordinatorUnitOfWork<"entries" | "versions" | "blobs" | "blobReferences" | "state" | "gc" | "maintenance">;
-	blobExists: (vaultId: string, blobId: string) => Promise<boolean>;
+	blobExists: BlobExists;
+	requireSessionAccess: (session: EntrySession) => void;
+	unitOfWork: CoordinatorUnitOfWork<"entries" | "versions" | "blobs" | "blobReferences" | "state" | "maintenance">;
 	now: () => number;
 	newId: () => string;
 	reportError: ReportError;
@@ -29,84 +30,107 @@ export type Commit = ReturnType<typeof createCommit>;
 
 export function createCommit({
 	unitOfWork,
-	blobLocks,
-	blobExists,
+	requireSessionAccess,
 	now: readTime,
 	newId,
 	reportError,
 	ensureMaintenanceArmed,
+	blobLocks,
+	blobExists,
 }: Dependencies) {
-	return async function commit(
-		author: EntryAuthor,
-		input: { mutations: Mutation[] },
-		options: CommitOptions = {},
-	): Promise<CommitResult> {
-		const upsertBlobIds = new Set<string>();
-		for (const { op, blobId } of input.mutations) {
-			if (op === "upsert" && blobId) upsertBlobIds.add(blobId);
-		}
-		const result = await blobLocks.run(upsertBlobIds, async () => {
-			const unavailableBlobIds = new Set<string>();
-			await Promise.all(
-				Array.from(upsertBlobIds, async (blobId) => {
-					const exists = await blobExists(author.vaultId, blobId);
-					if (!exists) {
-						unavailableBlobIds.add(blobId);
-					}
-				}),
-			);
+	function requireAccess(author: EntrySession, state: CoordinatorStores["state"]) {
+		requireSessionAccess(author);
+		const session = state.readSessionState();
+		if (!session || session.vaultId !== author.vaultId) throw new Error("durable object vault id mismatch");
+		return session;
+	}
 
-			const now = readTime();
-			return unitOfWork.run((stores) => {
-				if (stores.state.readSyncPause()) throw new SyncCoordinatorApplicationError("sync_paused");
-				if (stores.state.readVaultId() !== author.vaultId) throw new Error("durable object vault id mismatch");
-				const initialCursor = stores.state.currentCursor();
-				const versionExpiresAt = now + stores.state.readVersionHistoryRetentionDays() * DAY_IN_MS;
-				const seen = new Set<string>();
-				const results: CommitMutationBatchResult[] = [];
-				let broadcastCursor: number | null = null;
-				let highestResponseCursor: number | null = null;
-				for (const raw of input.mutations) {
-					const mutation = { ...raw, mutationId: raw.mutationId.trim() };
-					const duplicate = seen.has(mutation.mutationId);
-					seen.add(mutation.mutationId);
-					const current = duplicate ? null : stores.entries.readEntry(mutation.entryId);
-					const decision: EntryMutationDecision =
-						resolveMutationRevision(mutation, current, duplicate) ??
-						decideNewEntryMutation({
-							mutation,
-							current,
-							blob: readBlobAvailability(mutation, unavailableBlobIds, stores.blobs),
-							cursor: broadcastCursor ?? initialCursor,
-							author,
-							now,
-							versionExpiresAt,
-							forcedHistoryBefore: options.forcedHistoryBefore ?? null,
-						});
-					if (decision.status === "rejected") {
-						results.push(decision);
-						continue;
-					}
-					if (decision.status === "apply") {
-						persistMutation(stores, decision, newId);
-						broadcastCursor = decision.result.cursor;
-					}
-					results.push(decision.result);
-					highestResponseCursor = Math.max(highestResponseCursor ?? 0, decision.result.cursor);
+	function applyBatch(
+		author: EntrySession,
+		batch: readonly BatchItem[],
+		origin: MutationOrigin,
+		checkReference: CheckReference,
+	): CommitResult {
+		const now = readTime();
+		return unitOfWork.run((stores) => {
+			// Access and entry heads may have changed during object preflight.
+			const { currentCursor: initialCursor, versionHistoryRetentionDays } = requireAccess(author, stores.state);
+			const versionExpiresAt = historyExpiry(now, versionHistoryRetentionDays);
+			const ids = batch.filter(item => !item.duplicate).map(item => item.mutation.entryId);
+			const writes = createMutationBatch(stores, newId, ids);
+			const results: CommitMutationBatchResult[] = [];
+			let broadcastCursor: number | null = null;
+			let gcAt: number | null = null;
+			let highestResponseCursor: number | null = null;
+			for (const { mutation, duplicate, rejection } of batch) {
+				const current = duplicate ? null : writes.readEntry(mutation.entryId);
+				const decision: EntryMutationDecision =
+					resolveMutationReplay(mutation, current, duplicate) ??
+					rejection ??
+					rejectStaleMutation(mutation, current) ??
+					decideNewEntryMutation({
+						mutation,
+						current,
+						blob: checkReference(mutation, writes.references, now),
+						cursor: broadcastCursor ?? initialCursor,
+						author,
+						now,
+						versionExpiresAt,
+						origin,
+					});
+				if (decision.status === "rejected") {
+					results.push(decision);
+					continue;
 				}
+				if (decision.status === "apply") {
+					const deadline = writes.persist(decision);
+					if (deadline !== null) gcAt = Math.min(gcAt ?? deadline, deadline);
+					broadcastCursor = decision.result.cursor;
+				}
+				results.push(decision.result);
+				highestResponseCursor = Math.max(highestResponseCursor ?? 0, decision.result.cursor);
+			}
 
-				if (broadcastCursor !== null) {
-					stores.state.saveCommit(broadcastCursor, now);
-					enqueueCommitMaintenance(stores, now);
-				}
-				const responseCursor = highestResponseCursor ?? initialCursor;
-				return {
-					cursor: responseCursor,
-					results,
-					broadcastCursor,
-				} satisfies CommitResult;
-			});
+			if (broadcastCursor !== null) {
+				writes.flush();
+				stores.state.saveCommit(broadcastCursor, now);
+				enqueueCommitMaintenance(stores, now, gcAt);
+			}
+			return { cursor: highestResponseCursor ?? initialCursor, results, broadcastCursor };
 		});
+	}
+
+	async function commitBatch(author: EntrySession, batch: readonly BatchItem[], origin: MutationOrigin) {
+		function plan() {
+			requireAccess(author, unitOfWork.stores.state);
+			return planV2Commit(unitOfWork.stores.entries, batch);
+		}
+
+		const initial = plan();
+		if (initial.status === "replayed") return initial.result;
+		const locked = commitBlobIds(initial.references);
+		return blobLocks.run(locked, async waited => {
+			// The previous lock owner may have just committed this very batch.
+			let ids = locked;
+			if (waited) {
+				const current = plan();
+				if (current.status === "replayed") return current.result;
+				ids = commitBlobIds(current.references);
+				for (const id of ids) {
+					if (!locked.has(id)) throw new Error("commit reference was not locked");
+				}
+			}
+			const check = await preflightCommitReferences(blobExists, author.vaultId, ids);
+			return applyBatch(author, batch, origin, check);
+		});
+	}
+
+	return async function commit(
+		author: EntrySession,
+		input: { mutations: Mutation[] },
+		origin: MutationOrigin = "edit",
+	): Promise<CommitResult> {
+		const result = await commitBatch(author, prepareV2Batch(input.mutations), origin);
 
 		// The jobs are durable. A replay or coordinator restart can also repair a lost alarm.
 		if (result.results.some((item) => item.status === "accepted")) {
@@ -114,10 +138,4 @@ export function createCommit({
 		}
 		return result;
 	};
-}
-
-function readBlobAvailability(mutation: Mutation, unavailable: ReadonlySet<string>, blobs: BlobStore) {
-	if (mutation.op === "delete" || !mutation.blobId) return "available";
-	if (unavailable.has(mutation.blobId)) return "missing_object";
-	return blobs.readBlob(mutation.blobId) ? "available" : "missing_row";
 }

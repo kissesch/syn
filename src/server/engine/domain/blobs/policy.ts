@@ -1,3 +1,5 @@
+import type { StorageStatusSnapshot } from "../vault-health/state";
+import { checkStorageQuota, type QuotaRejection } from "./quota";
 import { staleStagedBlobReason, type BlobState } from "./model";
 
 export type ExistingBlobForStage = {
@@ -8,22 +10,19 @@ export type ExistingBlobForStage = {
 
 export type BlobStageDecision =
 	| { kind: "sync_paused"; reason: string }
-	| { kind: "rejected"; code: "file_too_large"; maxFileSizeBytes: number; sizeBytes: number }
 	| { kind: "rejected"; code: "blob_already_live"; sizeBytes: number }
 	| { kind: "rejected"; code: "blob_size_changed"; previousSizeBytes: number; sizeBytes: number }
-	| { kind: "rejected"; code: "quota_exceeded"; storageLimitBytes: number; usedBytes: number; sizeBytes: number }
+	| QuotaRejection
 	| { kind: "staged"; storageDeltaBytes: number };
 
-export function decideBlobStage(input: {
+export function decideV2BlobStage(input: {
+	storage: StorageStatusSnapshot;
 	blobId: string;
 	sizeBytes: number;
 	now: number;
 	staleAfterMs: number;
 	existing: ExistingBlobForStage | null;
 	isPinned: boolean;
-	storageUsedBytes: number;
-	storageLimitBytes: number;
-	maxFileSizeBytes: number;
 }): BlobStageDecision {
 	if (
 		// An unreferenced staged object is an unfinished upload, not evidence of
@@ -38,16 +37,8 @@ export function decideBlobStage(input: {
 		};
 	}
 
-	if (input.maxFileSizeBytes > 0 && input.sizeBytes > input.maxFileSizeBytes) {
-		return {
-			kind: "rejected",
-			code: "file_too_large",
-			maxFileSizeBytes: input.maxFileSizeBytes,
-			sizeBytes: input.sizeBytes,
-		};
-	}
-
-	if (input.existing && input.isPinned) {
+	// Only an unpublished upload can retry under the same key.
+	if (input.existing && (input.isPinned || input.existing.state !== "staged")) {
 		return {
 			kind: "rejected",
 			code: "blob_already_live",
@@ -64,22 +55,7 @@ export function decideBlobStage(input: {
 		};
 	}
 
-	if (
-		!input.existing &&
-		input.storageLimitBytes > 0 &&
-		input.storageUsedBytes + input.sizeBytes > input.storageLimitBytes
-	) {
-		return {
-			kind: "rejected",
-			code: "quota_exceeded",
-			storageLimitBytes: input.storageLimitBytes,
-			sizeBytes: input.sizeBytes,
-			usedBytes: input.storageUsedBytes,
-		};
-	}
-
-	return {
-		kind: "staged",
-		storageDeltaBytes: input.existing ? 0 : input.sizeBytes,
-	};
+	if (input.existing) return { kind: "staged", storageDeltaBytes: 0 };
+	return checkStorageQuota(input.storage, input.sizeBytes) ??
+		{ kind: "staged", storageDeltaBytes: input.sizeBytes };
 }

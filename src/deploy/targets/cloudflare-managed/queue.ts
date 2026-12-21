@@ -2,6 +2,7 @@ import { readPolarProductIdsByPlanId } from "../../../server/modules/billing/man
 import type { SubscriptionPolicyRefreshMessage } from "../../../server/modules/subscription";
 import {
 	CoordinatorVaultPolicyWriter,
+	DrizzleSubscriptionExpiryStore,
 	createPolicyRefresh,
 	SubscriptionPolicyRefreshConsumer,
 } from "../../../server/modules/subscription";
@@ -30,6 +31,7 @@ export function createQueueConsumer(env: ManagedEnv): QueueConsumer {
 		managedPolicy(db, readPolarProductIdsByPlanId(env)),
 		vaults,
 		new CoordinatorVaultPolicyWriter(coordinatorClient),
+		new DrizzleSubscriptionExpiryStore(db),
 	);
 	return new QueueConsumer(
 		new SubscriptionPolicyRefreshConsumer(subscriptions),
@@ -37,7 +39,7 @@ export function createQueueConsumer(env: ManagedEnv): QueueConsumer {
 	);
 }
 
-export class QueueConsumer {
+class QueueConsumer {
 	constructor(
 		private readonly policyRefreshConsumer: SubscriptionPolicyRefreshConsumer,
 		private readonly retentionEmailConsumer: VaultRetentionEmailConsumer,
@@ -65,8 +67,3 @@ function isQueueMessage<T extends QueueMessage["type"]>(
 ): message is Message<Extract<QueueMessage, { type: T }>> {
 	return message.body?.type === type;
 }
-
-export type {
-	SubscriptionPolicyRefreshMessage,
-	VaultRetentionEmailMessage
-};

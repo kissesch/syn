@@ -1,4 +1,4 @@
-export { createBetterAuth } from "./better-auth";
+export { clearDeletedAccountCookies, createBetterAuth } from "./better-auth";
 export type { AuthFeatureConfig, AuthPlugin } from "./better-auth";
 export { OIDC_RETRY_COOLDOWN_MS, createOidcAuth } from "./oidc/auth";
 export { MissingOidcVariablesError, parseOidcProviderConfig } from "./oidc/config";
@@ -10,4 +10,4 @@ export { requiresSignUpAllowlist } from "./policies/sign-up-allowlist";
 export { registerAuthRoutes } from "./routes";
 export type { AuthHttpHandler } from "./routes";
 export { createBetterAuthSessionReader, displayNameFromAuthenticatedUser } from "./session";
-export type { AuthenticatedUser, SessionReader } from "./session";
+export type { AuthenticatedSession, AuthenticatedUser, SessionReader } from "./session";

@@ -21,6 +21,12 @@ function subscription(organizationId: string): PolarSubscriptionUpsertInput {
 }
 
 describe("DrizzleBillingStore", () => {
+	it("ignores late subscription updates for a deleted organization", async () => {
+		const { db, store } = await setup();
+		expect(await store.upsertPolarSubscription(subscription("deleted"))).toBe(false);
+		expect(await db.select().from(schema.polarSubscription)).toEqual([]);
+	});
+
 	it("keeps subscription webhooks idempotent", async () => {
 		const { db, store } = await setup();
 		await store.upsertPolarSubscription(subscription("org-a"));
@@ -36,7 +42,7 @@ describe("DrizzleBillingStore", () => {
 		const { db, store } = await setup();
 		await store.upsertPolarSubscription(subscription("org-a"));
 
-		await expect(store.upsertPolarSubscription(subscription("org-b"))).rejects.toThrow();
+		await expect(store.upsertPolarSubscription(subscription("org-b"))).rejects.toThrow("UNIQUE constraint failed: organization.polar_customer_id");
 
 		expect(await db.select().from(schema.polarSubscription)).toEqual([
 			expect.objectContaining({ organizationId: "org-a", polarCustomerId: "same-customer" }),

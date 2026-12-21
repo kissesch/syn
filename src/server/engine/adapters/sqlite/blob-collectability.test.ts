@@ -1,10 +1,12 @@
+import { testId } from "../../../../../test/helpers/uuid";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	createSqliteCoordinator,
 	closeAllTestSqliteCoordinators,
 } from "../../../../../test/helpers/sqlite-coordinator";
 import { decideBlobCollection } from "../../domain/blobs/gc-policy";
-import { deleteCollectibleBlobRecords } from "../../application/blobs/accounting";
+import { claimForDeletion, eligibleClaims, settleDeletion } from "../../application/blobs/accounting";
+import { canReadBlob } from "../../application/blobs/references";
 import type { BlobState } from "../../domain/blobs/model";
 
 afterEach(closeAllTestSqliteCoordinators);
@@ -14,17 +16,19 @@ describe("SQL and domain GC contract", () => {
 		const { unitOfWork } = await createSqliteCoordinator();
 		const now = 1000;
 		const expected: string[] = [];
+		const withRetries: string[] = [];
 		let count = 0;
 		unitOfWork.run((stores) => {
 			for (const state of [
 				"staged",
 				"live",
 				"pending_delete",
+				"deleting",
 			] satisfies BlobState[]) {
 				for (const deleteAfter of [null, now - 1, now, now + 1]) {
 					for (const current of [false, true]) {
 						for (const historyExpiry of [null, now - 1, now, now + 1]) {
-							const id = `blob-${count++}`;
+							const id = testId(`blob-${count++}`);
 							stores.blobs.persistStage(id, {
 								sizeBytes: 1,
 								now: 1,
@@ -41,7 +45,7 @@ describe("SQL and domain GC contract", () => {
 									updatedSeq: 1,
 									updatedAt: 1,
 									updatedByUserId: "user",
-									updatedByLocalVaultId: "local",
+									updatedByLocalVaultId: testId("local"),
 									lastMutationId: id,
 								});
 							if (historyExpiry !== null)
@@ -57,7 +61,7 @@ describe("SQL and domain GC contract", () => {
 									createdAt: 1,
 									expiresAt: historyExpiry,
 									createdByUserId: "user",
-									createdByLocalVaultId: "local",
+									createdByLocalVaultId: testId("local"),
 								});
 							const facts = {
 								state,
@@ -70,49 +74,44 @@ describe("SQL and domain GC contract", () => {
 								hasCurrentReference: facts.hasCurrentReference,
 								hasRetainedHistory: facts.hasRetainedHistory,
 							});
-							const collectible =
-								decideBlobCollection(facts, now).kind === "collectible";
-							expect(stores.gc.listCollectibleBlobs(now, 1, [id]).length > 0).toBe(
+							const read = canReadBlob(stores, id, now);
+							const readable = state === "live" || state === "staged" ||
+								(state === "pending_delete" && (current || facts.hasRetainedHistory));
+							expect(read).toBe(readable);
+							const unpinned = !current && !facts.hasRetainedHistory;
+							const collectible = unpinned &&
+								(state === "staged" || state === "pending_delete") &&
+								deleteAfter !== null && deleteAfter <= now;
+							expect(decideBlobCollection(facts, now).kind === "collectible").toBe(collectible);
+							expect(eligibleClaims(stores.gc, [id], now).length > 0).toBe(
 								collectible,
 							);
 							if (collectible) expected.push(id);
+							if (collectible || (unpinned && state === "deleting" && deleteAfter !== null && deleteAfter <= now + 1)) {
+								withRetries.push(id);
+							}
 						}
 					}
 				}
 			}
 			stores.state.adjustStorageUsedBytes(count);
 		});
-		const listed = unitOfWork.stores.gc.listCollectibleBlobs(now, count);
-		expect(listed.map((row) => row.blobId).sort()).toEqual(expected.sort());
-		for (const row of listed)
-			expect(
-				decideBlobCollection(
-					{
-						state: row.state,
-						deleteAfter: row.deleteAfter,
-						...row.referenceFacts,
-					},
-					now,
-				).kind,
-			).toBe("collectible");
-		const deleted = unitOfWork.run((stores) =>
-			deleteCollectibleBlobRecords(
-				stores,
-				Array.from({ length: count }, (_, i) => `blob-${i}`),
-				now,
-			),
-		);
+		const ids = Array.from({ length: count }, (_, i) => testId(`blob-${i}`));
+		expect(eligibleClaims(unitOfWork.stores.gc, ids, now, now + 1).sort()).toEqual(withRetries.sort());
+		const claims = unitOfWork.run(stores => claimForDeletion(stores, ids, id => `vault/${id}`, now));
+		expect(claims.map(c => c.blobId).sort()).toEqual(expected.sort());
+		const deleted = unitOfWork.run(stores => settleDeletion(stores, claims));
 		expect(deleted.map((row) => row.blobId).sort()).toEqual(expected);
 		expect(unitOfWork.stores.state.readStorageUsedBytes()).toBe(
 			count - expected.length,
 		);
 	});
 
-	it("applies reference filtering before LIMIT so pinned rows cannot starve collectible rows", async () => {
+	it("moves a bounded page of pinned rows aside so later candidates become reachable", async () => {
 		const { unitOfWork } = await createSqliteCoordinator();
 		unitOfWork.run((stores) => {
 			for (let i = 0; i < 12; i++) {
-				const id = `blob-${String(i).padStart(2, "0")}`;
+				const id = testId(`blob-${String(i).padStart(2, "0")}`);
 				stores.blobs.persistStage(id, { sizeBytes: 1, now: 1, deleteAfter: 2 });
 				if (i < 10)
 					stores.entries.upsertEntry({
@@ -124,13 +123,16 @@ describe("SQL and domain GC contract", () => {
 						updatedSeq: 1,
 						updatedAt: 1,
 						updatedByUserId: "user",
-						updatedByLocalVaultId: "local",
+						updatedByLocalVaultId: testId("local"),
 						lastMutationId: id,
 					});
 			}
 		});
-		expect(
-			unitOfWork.stores.gc.listCollectibleBlobs(2, 1).map((row) => row.blobId),
-		).toEqual(["blob-10"]);
+		const { gc } = unitOfWork.stores;
+		const first = gc.dueBlobIds(2, 10, 2);
+		expect(first).toHaveLength(10);
+		expect(unitOfWork.run(stores => claimForDeletion(stores, first, id => `vault/${id}`, 2))).toEqual([]);
+		const next = gc.dueBlobIds(2, 1, 2);
+		expect(eligibleClaims(gc, next, 2)).toEqual([testId("blob-10")]);
 	});
 });

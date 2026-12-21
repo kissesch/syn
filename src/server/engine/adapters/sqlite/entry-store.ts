@@ -1,8 +1,11 @@
+import { revisionContent } from "../../domain/replication/projections";
 import type {
 	CurrentEntry,
 	CommittedEntry,
+	MutationHead,
 } from "../../domain/replication/revision";
-import { eq } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { compareIds, idBatches, lookupBatches } from "./id-batches";
 
 import * as doSchema from "../../../db/do";
 import type { DeletedEntryPageCursor, EntryStatePageCursor } from "../../domain/replication/types";
@@ -10,7 +13,21 @@ import type {
 	DeletedEntry,
 	EntryState,
 } from "../../domain/replication/projections";
-import type { CoordinatorStorageHandle } from "./storage-handle";
+import { runChanges, type CoordinatorStorageHandle } from "./storage-handle";
+
+function stateFilter(since: number, target: number, after: EntryStatePageCursor | null, ids?: string[]) {
+	const { entries } = doSchema;
+	// Seek from the stronger lower bound. Bind the UUID through its column
+	// encoder so SQLite compares both keys in the index's binary order.
+	const lowerBound = after && after.updatedSeq > since
+		? sql`(${entries.updatedSeq}, ${entries.entryId}) > (${after.updatedSeq}, ${sql.param(after.entryId, entries.entryId)})`
+		: gt(entries.updatedSeq, since);
+	return and(
+		lowerBound,
+		lte(entries.updatedSeq, target),
+		ids && inArray(entries.entryId, ids),
+	);
+}
 
 export class CoordinatorEntryStore {
 	constructor(private readonly handle: CoordinatorStorageHandle) {}
@@ -22,79 +39,38 @@ export class CoordinatorEntryStore {
 		limit: number,
 		entryIds?: readonly string[],
 	): EntryState[] {
-		const rows = this.handle
-			.exec<{
-				entry_id: string;
-				revision: number;
-				blob_id: string | null;
-				blob_size: number | null;
-				encrypted_metadata: string;
-				deleted: number;
-				updated_seq: number;
-				updated_at: number;
-			}>(
-				`
-				SELECT
-					entry_id,
-					revision,
-					blob_id,
-					encrypted_metadata,
-					deleted,
-					updated_seq,
-					updated_at,
-					(SELECT size_bytes FROM blobs WHERE blobs.blob_id = entries.blob_id) AS blob_size
-				FROM entries
-				WHERE updated_seq > ?
-					AND updated_seq <= ?
-					${entryIds ? "AND entry_id IN (SELECT value FROM json_each(?))" : ""}
-					AND (
-						? IS NULL
-						OR updated_seq > ?
-						OR (updated_seq = ? AND entry_id > ?)
-					)
-				ORDER BY updated_seq ASC, entry_id ASC
-				LIMIT ?
-				`,
-				sinceCursor,
-				targetCursor,
-				...(entryIds ? [JSON.stringify(entryIds)] : []),
-				after?.updatedSeq ?? null,
-				after?.updatedSeq ?? null,
-				after?.updatedSeq ?? null,
-				after?.entryId ?? null,
-				limit,
-			)
-			.toArray();
+		const { entries, blobs } = doSchema;
+		const batches = entryIds ? idBatches(entryIds) : [undefined];
+		const rows = batches.flatMap(ids => this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			blobId: entries.blobId,
+			blobSize: blobs.sizeBytes,
+			kind: blobs.kind,
+			encryptedMetadata: entries.encryptedMetadata,
+			deleted: entries.deleted,
+			updatedSeq: entries.updatedSeq,
+			updatedAt: entries.updatedAt,
+		})
+			.from(entries)
+			.leftJoin(blobs, eq(entries.blobId, blobs.blobId))
+			.where(stateFilter(sinceCursor, targetCursor, after, ids))
+			.orderBy(asc(entries.updatedSeq), asc(entries.entryId))
+			.limit(limit)
+			.all());
 
-		return rows.map((row) => ({
-			entryId: row.entry_id,
-			revision: Number(row.revision),
-			blobId: row.blob_id,
-			blobSize: Number(row.deleted) !== 0 || row.blob_size === null ? null : Number(row.blob_size),
-			encryptedMetadata: row.encrypted_metadata,
-			deleted: Number(row.deleted) !== 0,
-			updatedSeq: Number(row.updated_seq),
-			updatedAt: Number(row.updated_at),
+		// Each batch can contribute at most one page. Merge before trimming so
+		// the continuation is independent of the caller's ID order.
+		if (batches.length > 1) {
+			rows.sort((a, b) => a.updatedSeq - b.updatedSeq || compareIds(a.entryId, b.entryId));
+			rows.length = Math.min(rows.length, limit);
+		}
+		return rows.map(({ kind, ...row }) => ({
+			...row,
+			...revisionContent(row.deleted ? null : row.blobId, kind, row.blobSize),
+			blobSize: row.deleted ? null : row.blobSize,
+			deleted: Boolean(row.deleted),
 		}));
-	}
-
-	countEntryStates(sinceCursor: number, targetCursor: number, entryIds?: readonly string[]): number {
-		const row = this.handle
-			.exec<{ total: number }>(
-				`
-				SELECT COUNT(*) AS total
-				FROM entries
-				WHERE updated_seq > ?
-					AND updated_seq <= ?
-					${entryIds ? "AND entry_id IN (SELECT value FROM json_each(?))" : ""}
-				`,
-				sinceCursor,
-				targetCursor,
-				...(entryIds ? [JSON.stringify(entryIds)] : []),
-			)
-			.one();
-
-		return Number(row.total);
 	}
 
 	listDeletedEntries(
@@ -102,112 +78,80 @@ export class CoordinatorEntryStore {
 		now: number,
 		limit: number,
 	): DeletedEntry[] {
-		const rows = this.handle
-			.exec<{
-				entry_id: string;
-				revision: number;
-				encrypted_metadata: string;
-				deleted_at: number;
-			}>(
-				`
-				SELECT
-					entry_id,
-					revision,
-					encrypted_metadata,
-					updated_at AS deleted_at
-				FROM entries
-				WHERE deleted = 1
-					AND revision > 0
-					AND (
-						? IS NULL
-						OR updated_at < ?
-						OR (updated_at = ? AND entry_id < ?)
-					)
-					AND EXISTS (
-						SELECT 1
-						FROM entry_versions
-						WHERE entry_versions.entry_id = entries.entry_id
-							AND entry_versions.op_type = 'upsert'
-							AND entry_versions.blob_id IS NOT NULL
-							AND entry_versions.expires_at > ?
-					)
-				ORDER BY updated_at DESC, entry_id DESC
-				LIMIT ?
-				`,
-				before?.deletedAt ?? null,
-				before?.deletedAt ?? null,
-				before?.deletedAt ?? null,
-				before?.entryId ?? null,
-				now,
-				limit,
-			)
-			.toArray();
+		const { entries, entryVersions } = doSchema;
+		return this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			encryptedMetadata: entries.encryptedMetadata,
+			deletedAt: entries.updatedAt,
+		})
+			.from(entries)
+			.where(and(
+				sql`${entries.deleted} = 1`,
+				gt(entries.revision, 0),
+				before ? sql`(${entries.updatedAt}, ${entries.entryId}) <
+					(${before.deletedAt}, ${sql.param(before.entryId, entries.entryId)})` : undefined,
+				exists(this.handle.db.select({ id: entryVersions.entryId }).from(entryVersions).where(and(
+					eq(entryVersions.entryId, entries.entryId),
+					eq(entryVersions.opType, "upsert"),
+					isNotNull(entryVersions.blobId),
+					gt(entryVersions.expiresAt, now),
+				))),
+			))
+			.orderBy(desc(entries.updatedAt), desc(entries.entryId))
+			.limit(limit)
+			.all();
+	}
 
-		return rows.map((row) => ({
-			entryId: row.entry_id,
-			revision: Number(row.revision),
-			encryptedMetadata: row.encrypted_metadata,
-			deletedAt: Number(row.deleted_at),
-		}));
+	readMutationHeads(entryIds: readonly string[]): MutationHead[] {
+		const { entries } = doSchema;
+		const lookup = (id: string) => this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			updatedSeq: entries.updatedSeq,
+			lastMutationId: entries.lastMutationId,
+		}).from(entries).where(eq(entries.entryId, id));
+		return lookupBatches(entryIds, lookup).flatMap(query => query.all());
+	}
+
+	readEntries(entryIds: readonly string[]): CurrentEntry[] {
+		const { entries } = doSchema;
+		const lookup = (id: string) => this.handle.db.select({
+			entryId: entries.entryId,
+			revision: entries.revision,
+			blobId: entries.blobId,
+			encryptedMetadata: entries.encryptedMetadata,
+			deleted: entries.deleted,
+			updatedSeq: entries.updatedSeq,
+			lastMutationId: entries.lastMutationId,
+		}).from(entries).where(eq(entries.entryId, id));
+		return lookupBatches(entryIds, lookup).flatMap(query => query.all())
+			.map(row => ({ ...row, deleted: Boolean(row.deleted) }));
 	}
 
 	readEntry(entryId: string): CurrentEntry | null {
-		const row = this.handle.db
-			.select({
-				entryId: doSchema.entries.entryId,
-				revision: doSchema.entries.revision,
-				blobId: doSchema.entries.blobId,
-				encryptedMetadata: doSchema.entries.encryptedMetadata,
-				deleted: doSchema.entries.deleted,
-				updatedSeq: doSchema.entries.updatedSeq,
-				lastMutationId: doSchema.entries.lastMutationId,
-			})
-			.from(doSchema.entries)
-			.where(eq(doSchema.entries.entryId, entryId))
-			.limit(1)
-			.get();
-
-		return row
-			? {
-					entryId: row.entryId,
-					revision: Number(row.revision),
-					blobId: row.blobId,
-					encryptedMetadata: row.encryptedMetadata,
-					deleted: Number(row.deleted) !== 0,
-					updatedSeq: Number(row.updatedSeq),
-					lastMutationId: row.lastMutationId,
-				}
-			: null;
+		return this.readEntries([entryId])[0] ?? null;
 	}
+
 	upsertEntry(input: CommittedEntry): void {
-		this.handle.db
+		const { entryId, deleted, ...revision } = input;
+		const values = { ...revision, deleted: deleted ? 1 : 0 };
+		const insert = this.handle.db
 			.insert(doSchema.entries)
-			.values({
-				entryId: input.entryId,
-				revision: input.revision,
-				blobId: input.blobId,
-				encryptedMetadata: input.encryptedMetadata,
-				deleted: input.deleted ? 1 : 0,
-				updatedSeq: input.updatedSeq,
-				updatedAt: input.updatedAt,
-				updatedByUserId: input.updatedByUserId,
-				updatedByLocalVaultId: input.updatedByLocalVaultId,
-				lastMutationId: input.lastMutationId,
-			})
-			.onConflictDoUpdate({
-				target: doSchema.entries.entryId,
-				set: {
-					revision: input.revision,
-					blobId: input.blobId,
-					encryptedMetadata: input.encryptedMetadata,
-					deleted: input.deleted ? 1 : 0,
-					updatedSeq: input.updatedSeq,
-					updatedAt: input.updatedAt,
-					updatedByUserId: input.updatedByUserId,
-					updatedByLocalVaultId: input.updatedByLocalVaultId,
-					lastMutationId: input.lastMutationId,
-				},
-			})
-			.run();
+			.values({ entryId, ...values })
+			.onConflictDoUpdate({ target: doSchema.entries.entryId, set: values });
+		if (runChanges(this.handle, insert) !== 1) throw new Error("Could not persist entry revision");
+	}
+
+	updateMetadata(input: CommittedEntry): void {
+		const { entries } = doSchema;
+		// Keep the blob index untouched for renames and other metadata-only edits.
+		const update = this.handle.db.update(entries).set({
+			revision: input.revision, encryptedMetadata: input.encryptedMetadata,
+			updatedSeq: input.updatedSeq, updatedAt: input.updatedAt,
+			updatedByUserId: input.updatedByUserId, updatedByLocalVaultId: input.updatedByLocalVaultId,
+			lastMutationId: input.lastMutationId,
+		}).where(eq(entries.entryId, input.entryId));
+		if (runChanges(this.handle, update) !== 1) throw new Error("Could not persist entry revision");
 	}
 }

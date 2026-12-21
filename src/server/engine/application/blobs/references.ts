@@ -1,40 +1,67 @@
 import type { CoordinatorStores } from "../ports/unit-of-work";
-import { decidePendingDelete } from "../../domain/blobs/gc-policy";
+import {
+	canReadV2Blob,
+	v2PublicationStatus,
+	type PublicationStatus,
+	type V2BlobFacts,
+} from "../../domain/blobs/access-policy";
+import type { Mutation } from "../../domain/replication/types";
 
-type Stores = Pick<CoordinatorStores, "blobs" | "blobReferences">;
+type Stores = Pick<CoordinatorStores, "blobReferences"> & {
+	blobs: Pick<CoordinatorStores["blobs"], "readBlob">;
+};
 
-/** Called after the current entry has been written in the same transaction. */
-export function replaceBlobReference(
+export type BlobExists = (vaultId: string, blobId: string) => Promise<boolean>;
+
+export type CheckReference = (
+	mutation: Mutation,
 	stores: Stores,
-	releasedBlobId: string | null,
-	nextBlobId: string | null,
 	now: number,
-): void {
-	if (nextBlobId) {
-		stores.blobs.updateState(nextBlobId, "live", null);
-	}
-	// Replacing the current reference starts retirement even when history
-	// still pins the ciphertext. GC separately waits for that history to expire.
-	if (releasedBlobId && !stores.blobReferences.read(releasedBlobId, now).hasCurrentReference) {
-		stores.blobs.updateState(releasedBlobId, "pending_delete", now);
-	}
+) => PublicationStatus;
+
+function referencedBlobId(mutation: Mutation) {
+	return mutation.op === "upsert" ? mutation.blobId : null;
 }
 
-export function markUnpinnedBlobPendingDelete(
-	stores: Pick<CoordinatorStores, "blobs" | "blobReferences">,
-	blobId: string,
-	now: number,
-): void {
-	const blob = stores.blobs.readBlob(blobId);
-	if (!blob) return;
-	const decision = decidePendingDelete(
-		{
-			state: blob.state,
-			deleteAfter: blob.deleteAfter,
-			...stores.blobReferences.read(blobId, now),
-		},
-		now,
-	);
-	if (decision.kind === "mark_pending_delete")
-		stores.blobs.updateState(blobId, "pending_delete", decision.deleteAfter);
+export function commitBlobIds(mutations: readonly Mutation[]): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const mutation of mutations) {
+		const id = referencedBlobId(mutation);
+		if (id) ids.add(id);
+	}
+	return ids;
+}
+
+/** Hold the blob locks through the transaction. GC skips those IDs, but
+ * a purge can still remove history while object preflight is in flight. */
+export async function preflightCommitReferences(
+	blobExists: BlobExists,
+	vaultId: string,
+	ids: ReadonlySet<string>,
+): Promise<CheckReference> {
+	const missing = new Set<string>();
+	await Promise.all(Array.from(ids, async (id) => {
+		if (!(await blobExists(vaultId, id))) missing.add(id);
+	}));
+	return (mutation, stores, now) => {
+		const id = referencedBlobId(mutation);
+		if (!id) return "available";
+		if (!ids.has(id)) throw new Error("commit reference was not checked");
+		return v2PublicationStatus(missing.has(id)
+			? { exists: false }
+			: { exists: true, blob: v2BlobFacts(stores, id, now) });
+	};
+}
+
+function v2BlobFacts(stores: Stores, id: string, now: number): V2BlobFacts | null {
+	const blob = stores.blobs.readBlob(id);
+	if (!blob || blob.kind !== "whole") return null;
+	const { state } = blob;
+	return state === "pending_delete"
+		? { state, references: stores.blobReferences.read(id, now) }
+		: { state, deleteAfter: blob.deleteAfter };
+}
+
+export function canReadBlob(stores: Stores, id: string, now: number): boolean {
+	return canReadV2Blob(v2BlobFacts(stores, id, now));
 }
